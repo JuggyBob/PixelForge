@@ -1,0 +1,183 @@
+---
+import Base from "../layouts/Base.astro";
+import TiltFrame from "../components/TiltFrame.tsx";
+import GalleryRail from "../components/GalleryRail.tsx";
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const img = (p: string) => base + "img/" + p;
+
+const slides = [
+  { src: img("ai-images.png"), title: "AI image generation", blurb: "Local GGUF and SafeTensors models with live step previews in Results." },
+  { src: img("pipeline-generate.png"), title: "Generation pipeline", blurb: "Source-first template: Generate, AI upscale, Output — no Input node needed." },
+  { src: img("pipelines.png"), title: "Pipelines", blurb: "Reusable visual workflows on a pannable, zoomable node canvas." },
+  { src: img("image-converter.png"), title: "Converter", blurb: "Images, audio, video, documents, e-books and archives in one staged workspace." },
+  { src: img("ai-upscaling.png"), title: "AI upscaling", blurb: "Real-ESRGAN and friends, traditional resampling, tiled inference." },
+  { src: img("ocr-documents.png"), title: "OCR documents", blurb: "Ordered pages in, one DOCX (plus optional PDF) out." },
+  { src: img("processing-queue.png"), title: "Processing queue", blurb: "Persistent queue with progress, retries, verification and history." },
+];
+
+const features = [
+  {
+    title: "AI image generation",
+    body: "Generate images locally with stable-diffusion.cpp. GGUF bundles and SafeTensors checkpoints, Create/Edit/Transform/Inpaint/Extend/Reference modes, live previews while sampling, presets and a results gallery.",
+    icon: '<path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/>',
+  },
+  {
+    title: "Pipelines that generate",
+    body: "Chain operations on a visual canvas — including source steps that create their own inputs. The Generate-and-upscale template runs Generate, AI upscale, Output with no Input node. Hybrid graphs stay possible.",
+    icon: '<circle cx="5" cy="6" r="2.4"/><circle cx="19" cy="6" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="M7.2 7.2l3 8M16.8 7.2l-3 8M7.4 6h9.2"/>',
+  },
+  {
+    title: "Upscaling, still and moving",
+    body: "Five traditional algorithms plus Real-ESRGAN, SwinIR, SPAN, SCUNet, NAFNet and Waifu2x for images; frame-by-frame super-resolution with RIFE interpolation for video, audio preserved.",
+    icon: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7.5 7.5M3 21l7.5-7.5"/>',
+  },
+  {
+    title: "OCR into documents",
+    body: "Arrange scanned pages, recognize text with PP-OCRv6 or advanced models, review the reconstruction, and export one ordered DOCX with an optional PDF companion. Column-aware reading order.",
+    icon: '<path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h6M9 17h6"/>',
+  },
+  {
+    file: "",
+    title: "One converter, every format",
+    body: "Images, audio, video, documents, e-books and archives through bundled FFmpeg, ImageMagick, Pandoc, Typst and 7-Zip — with codec-aware presets, hardware encoding where a probe succeeds, and verified outputs.",
+    icon: '<path d="M4 7h13l-3 3M20 17H7l3-3"/>',
+  },
+  {
+    title: "Folders that run themselves",
+    body: "Watch folders wait for stable files and queue work automatically with the same validated settings as the main tools — processed-file state persists, output loops are avoided, and everything lands in the central queue and History.",
+    icon: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M10 12.5l8 0M14 9.5l3 3-3 3"/>',
+  },
+].map(f => ({ ...f, file: undefined }));
+
+const marquee = ["PNG", "JPEG", "WebP", "AVIF", "MP4", "MKV", "MP3", "DOCX", "PDF", "EPUB", "ZIP", "GGUF", "SafeTensors", "Real-ESRGAN", "RIFE", "PP-OCRv6", "FFmpeg"];
+---
+
+<Base path="/">
+  <!-- Hero -->
+  <section class="relative overflow-hidden">
+    <div class="mx-auto max-w-6xl px-4 sm:px-6 pt-32 sm:pt-40 pb-16 grid lg:grid-cols-2 gap-12 items-center">
+      <div class="min-w-0">
+        <div class="inline-flex items-center gap-2 glass rounded-full px-3.5 py-1.5 text-xs font-mono text-peach">
+          <span class="w-2 h-2 rounded-full bg-peach animate-pulse"></span>
+          v2.1.0 · AI image generation
+        </div>
+        <h1 class="mt-6 font-display font-bold tracking-tight text-[2.6rem] leading-[1.05] sm:text-6xl">
+          Your media studio,<br />
+          <span class="bg-gradient-to-r from-peach-soft via-peach to-ember bg-clip-text text-transparent">entirely on your PC.</span>
+        </h1>
+        <p class="mt-6 text-lg text-sand leading-relaxed max-w-xl">
+          Convert, upscale, OCR, automate — and now <span class="text-cream font-medium">generate images locally</span> with
+          stable-diffusion.cpp. No account, no cloud, no uploads. Your files never leave the machine.
+        </p>
+        <div class="mt-8 flex flex-wrap gap-3">
+          <a href="#download" class="px-6 py-3.5 rounded-2xl font-semibold text-[#2a1408] bg-gradient-to-br from-peach-soft to-ember shadow-[0_10px_36px_rgba(255,138,80,0.5)] hover:-translate-y-0.5 hover:shadow-[0_14px_44px_rgba(255,138,80,0.65)] transition">Download free</a>
+          <a href={base + "docs/"} class="px-6 py-3.5 rounded-2xl font-semibold glass text-cream hover:border-peach/40 transition">Read the docs</a>
+        </div>
+        <div class="mt-7 flex flex-wrap gap-x-5 gap-y-2 text-sm text-muted font-mono">
+          <span>Windows 10 1809+</span>
+          <span>Apache-2.0</span>
+          <span>100% local</span>
+          <span>10 languages</span>
+        </div>
+      </div>
+
+      <div class="relative min-w-0">
+        <div class="absolute -inset-8 bg-[radial-gradient(closest-side,rgba(255,138,80,0.22),transparent)] blur-2xl pointer-events-none"></div>
+        <TiltFrame client:visible src={img("ai-images.png")} alt="PixelForge AI Images generating a lighthouse image locally" titleBar="PixelForge — AI Images" />
+        <div class="hidden md:flex floaty absolute -left-6 -bottom-6 glass rounded-2xl px-4 py-3 items-center gap-3">
+          <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
+          <div class="text-xs leading-tight">
+            <div class="font-semibold text-cream">2.1s warm</div>
+            <div class="text-muted">regeneration after first load</div>
+          </div>
+        </div>
+        <div class="hidden md:flex floaty absolute -right-3 -top-10 glass rounded-2xl px-4 py-3 items-center gap-3" style="animation-delay:-3s">
+          <span class="text-peach font-mono text-sm">GGUF</span>
+          <div class="text-xs leading-tight">
+            <div class="font-semibold text-cream">+ SafeTensors</div>
+            <div class="text-muted">your own model folder</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="relative border-y border-line/60 bg-coal-2/40 py-3 overflow-hidden" aria-hidden="true">
+      <div class="marquee-track flex whitespace-nowrap gap-0 w-max">
+        {[0, 1].map(() => (
+          <div class="flex items-center">
+            {marquee.map((m) => (
+              <span class="mx-5 text-sm font-mono text-muted">{m}<span class="ml-10 text-ember">•</span></span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section id="features" class="mx-auto max-w-6xl px-4 sm:px-6 pt-24 scroll-mt-28">
+    <div class="reveal max-w-2xl">
+      <div class="font-mono text-xs tracking-[0.25em] text-peach uppercase">Everything local</div>
+      <h2 class="mt-3 font-display text-4xl sm:text-5xl font-bold tracking-tight">One studio for the whole workflow</h2>
+      <p class="mt-4 text-sand text-lg">Engines you already trust — FFmpeg, ImageMagick, Pandoc, ONNX Runtime, NCNN, llama.cpp, stable-diffusion.cpp — orchestrated through one persistent queue, with every output verified before it is committed.</p>
+    </div>
+    <div class="mt-12 grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+      {features.map((f) => (
+        <article class="spot-card reveal glass rounded-3xl p-6 min-w-0">
+          <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-peach/25 to-ember/15 border border-peach/25 flex items-center justify-center text-peach">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" set:html={f.icon} />
+          </div>
+          <h3 class="mt-5 font-display text-xl font-semibold">{f.title}</h3>
+          <p class="mt-2.5 text-sand leading-relaxed text-[15px]">{f.body}</p>
+        </article>
+      ))}
+    </div>
+  </section>
+
+  <!-- Gallery -->
+  <section id="gallery" class="mx-auto max-w-6xl px-4 sm:px-6 pt-24 scroll-mt-28">
+    <div class="reveal max-w-2xl">
+      <div class="font-mono text-xs tracking-[0.25em] text-peach uppercase">Visual tour</div>
+      <h2 class="mt-3 font-display text-4xl sm:text-5xl font-bold tracking-tight">See it run</h2>
+      <p class="mt-4 text-sand text-lg">Real screenshots from v2.1.0. Drag, swipe, or use the buttons — they always land on the slide they name.</p>
+    </div>
+    <div class="reveal mt-10">
+      <GalleryRail client:visible slides={slides} />
+    </div>
+  </section>
+
+  <!-- Download -->
+  <section id="download" class="mx-auto max-w-6xl px-4 sm:px-6 pt-24 scroll-mt-28">
+    <div class="reveal max-w-2xl">
+      <div class="font-mono text-xs tracking-[0.25em] text-peach uppercase">Download v2.1.0</div>
+      <h2 class="mt-3 font-display text-4xl sm:text-5xl font-bold tracking-tight">Pick your installer</h2>
+      <p class="mt-4 text-sand text-lg">Per-user installs, no administrator rights. Unsigned release — verify with `SHA256SUMS.txt` from the release page; SmartScreen may warn.</p>
+    </div>
+    <div class="mt-10 grid md:grid-cols-3 gap-5">
+      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.exe" class="spot-card reveal glass rounded-3xl p-6 block hover:border-peach/45 transition group min-w-0">
+        <div class="font-mono text-xs text-peach">RECOMMENDED</div>
+        <h3 class="mt-2 font-display text-2xl font-semibold">Setup EXE</h3>
+        <p class="mt-2 text-sand text-sm leading-relaxed">Inno Setup installer with shortcuts and an uninstaller. 212 MB.</p>
+        <span class="mt-5 inline-flex items-center gap-2 font-semibold text-peach group-hover:gap-3 transition-all">Download <span aria-hidden="true">→</span></span>
+      </a>
+      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.msi" class="spot-card reveal glass rounded-3xl p-6 block hover:border-peach/45 transition group min-w-0">
+        <div class="font-mono text-xs text-muted">ALTERNATIVE</div>
+        <h3 class="mt-2 font-display text-2xl font-semibold">MSI</h3>
+        <p class="mt-2 text-sand text-sm leading-relaxed">WiX per-user MSI for managed deployments. Refuses to coexist with the EXE install. 273 MB.</p>
+        <span class="mt-5 inline-flex items-center gap-2 font-semibold text-peach group-hover:gap-3 transition-all">Download <span aria-hidden="true">→</span></span>
+      </a>
+      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Portable-2.1.0-x64.zip" class="spot-card reveal glass rounded-3xl p-6 block hover:border-peach/45 transition group min-w-0">
+        <div class="font-mono text-xs text-muted">NO INSTALL</div>
+        <h3 class="mt-2 font-display text-2xl font-semibold">Portable ZIP</h3>
+        <p class="mt-2 text-sand text-sm leading-relaxed">Extract anywhere and run. Set <span class="font-mono text-peach-soft">PIXELFORGE_DATA_DIR</span> for a profile beside the exe. 323 MB.</p>
+        <span class="mt-5 inline-flex items-center gap-2 font-semibold text-peach group-hover:gap-3 transition-all">Download <span aria-hidden="true">→</span></span>
+      </a>
+    </div>
+    <div class="reveal mt-6 glass rounded-3xl px-6 py-5 flex flex-col md:flex-row gap-4 md:items-center text-sm text-sand">
+      <span class="font-mono text-peach shrink-0">Windows 10 1809+ · x64 · GPU optional</span>
+      <span class="min-w-0">AI generation wants a stable-diffusion.cpp runtime (downloaded in-app for your GPU: ROCm, Vulkan, CUDA 12 or CPU) plus your own GGUF/SafeTensors models. Everything else runs offline once installed.</span>
+      <a href={base + "docs/"} class="md:ml-auto shrink-0 font-semibold text-peach hover:text-cream transition">Setup guide →</a>
+    </div>
+  </section>
+</Base>
