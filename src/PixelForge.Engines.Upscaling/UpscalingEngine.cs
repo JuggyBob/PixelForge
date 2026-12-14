@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ImageMagick;
 using Microsoft.Extensions.Logging;
@@ -9,10 +10,19 @@ using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using PixelForge.Domain;
 using PixelForge.Domain.Capabilities;
+using PixelForge.Domain.Concurrency;
+using PixelForge.Domain.Constants;
 using PixelForge.Domain.Interfaces;
 using PixelForge.Domain.Models;
 
 namespace PixelForge.Engines.Upscaling;
+
+// IMG-16: the shared inference gate now lives in Domain
+// (PixelForge.Domain.Concurrency.SharedInferenceGate, process-wide
+// singleton) so NCNN subprocesses and ImageTools segmentation take the
+// same gate as these ONNX paths. The count stays 1 deliberately:
+// RifeInterpolator has no settings access and a SemaphoreSlim count is
+// fixed at construction.
 
 public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrameUpscaler, IDisposable
 {
@@ -24,14 +34,18 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
     private readonly IProcessRunner _processRunner;
     private readonly ConcurrentDictionary<SessionKey, SessionHolder> _sessions = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
-    private readonly SemaphoreSlim _inferenceGate = new(1, 1);
+    private bool _disposed;
     private readonly Timer _sessionCleanup;
+    // IMG-09: strict bound for model-validation smoke tests (gate queue +
+    // preflight; a single native Run itself cannot be interrupted).
+    private static readonly TimeSpan ModelValidationTimeout = TimeSpan.FromSeconds(60);
+    // IMG-18: minimum tile fed to dynamic ONNX models (edge tiles shrink
+    // below this after overlap cropping and some graphs reject them).
+    private const int MinimumTileSize = 16;
     private readonly string? _aiRuntimeError;
     private readonly bool _cpuAvailable;
     private readonly bool _directMlAvailable;
     private readonly string _onnxRuntimeVersion;
-    private static bool _magickInitialized;
-    private static readonly object MagickInitLock = new();
 
     public UpscalingEngine(IAppPaths paths, ISettingsService settings, ILogger<UpscalingEngine> logger,
         RifeInterpolator rife, INcnnRuntimeManager ncnn, IProcessRunner processRunner)
@@ -64,22 +78,17 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
     public string Id => EngineIds.Upscaling;
     public string DisplayName => "Upscaling engine";
-    public MediaCategory[] Categories => [MediaCategory.Image];
+    public IReadOnlyList<MediaCategory> Categories => [MediaCategory.Image];
 
-    private static void EnsureMagickInitialized()
+    // IMG-20: single-sourced in Domain.Constants.ImageLimits.
+    private static void EnsureMagickInitialized() => ImageLimits.EnsureMagickConfigured(() =>
     {
-        if (_magickInitialized) return;
-        lock (MagickInitLock)
-        {
-            if (_magickInitialized) return;
-            ResourceLimits.Memory = 1024UL * 1024 * 1024;
-            ResourceLimits.Disk = 8192UL * 1024 * 1024;
-            ResourceLimits.Thread = (ulong)Math.Clamp(Environment.ProcessorCount, 1, 8);
-            ResourceLimits.Width = 32768;
-            ResourceLimits.Height = 32768;
-            _magickInitialized = true;
-        }
-    }
+        ResourceLimits.Memory = ImageLimits.MagickMemoryLimitBytes;
+        ResourceLimits.Disk = ImageLimits.MagickDiskLimitBytes;
+        ResourceLimits.Thread = ImageLimits.MagickThreadLimit;
+        ResourceLimits.Width = (ulong)ImageLimits.MagickWidthLimit;
+        ResourceLimits.Height = (ulong)ImageLimits.MagickHeightLimit;
+    });
 
     public async Task<EngineCapability> ProbeAsync(CancellationToken cancellationToken = default)
     {
@@ -261,7 +270,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             return Task.FromResult(ValidationResult.Failure("upscale.operation", "The upscaling engine only supports upscaling operations."));
 
         var format = UpscaleFormatMap.ToMagick(request.OutputFormatId);
-        if (format is null)
+        if (format is null || !UpscaleFormatMap.CanWrite(request.OutputFormatId))
             return Task.FromResult(ValidationResult.Failure("upscale.format", "The selected output image format is not available."));
         var validationIssues = new List<ValidationIssue>();
 
@@ -325,6 +334,10 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
     {
         if (request.Settings is not UpscaleSettings settings)
             return ProcessingResult.Fail("The upscaling settings are invalid.");
+        // IMG-17: enforce the same CanWrite predicate here as in Validate,
+        // so direct ProcessAsync calls cannot write svg/heic/psd either.
+        if (!UpscaleFormatMap.CanWrite(request.OutputFormatId))
+            return ProcessingResult.Fail("The selected output image format cannot be written by the upscaler.");
         try
         {
             return settings.Method == UpscaleMethod.Ai
@@ -384,8 +397,9 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             stopwatch.Stop();
             var bytes = new FileInfo(request.TempOutputPath).Length;
             if (bytes == 0) return ProcessingResult.Fail("The image encoder produced no output.");
-            return ProcessingResult.Ok(request.TempOutputPath, null, bytes, stopwatch.Elapsed,
-                warnings: image.Depth > 8 ? ["The output was reduced to 8 bits per channel."] : [])
+            // BUG-9: this path never reduces depth, so do not warn about an
+            // 8-bit reduction that does not happen (AI paths still warn).
+            return ProcessingResult.Ok(request.TempOutputPath, null, bytes, stopwatch.Elapsed)
                 with { RequestedProvider = "CPU", ActualProvider = "CPU" };
         }, cancellationToken);
 
@@ -418,6 +432,9 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         if (source.Width * source.Height > 40_000_000)
             return ProcessingResult.Fail("The source image is too large for AI upscaling. Resize it or use traditional upscaling first.");
         var hadHighDepth = source.Depth > 8;
+        // IMG-15: pixels are forced to sRGB8 below; capture ICC presence
+        // first so the copy step can strip (not verbatim-copy) the profile.
+        var hadIccProfile = source.HasProfile("icc");
         if (hadHighDepth)
         {
             // Real-ESRGAN operates on 8-bit RGB; keep the source for metadata but reduce the inference copy.
@@ -429,6 +446,12 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         var (targetWidth, targetHeight) = CalculateTargetDimensions(width, height, settings);
         if ((long)targetWidth * targetHeight > 120_000_000)
             return ProcessingResult.Fail("The output image would exceed the 120 megapixel safety limit.");
+        // IMG-03: inference runs at the MODEL's scale and only resizes to the
+        // requested target afterwards, so the safety limit must also hold at
+        // model scale (a custom scale-down on a large source otherwise
+        // attempts a multi-hundred-megapixel allocation).
+        if ((long)width * height * descriptor.ScaleFactor * descriptor.ScaleFactor > 120_000_000)
+            return ProcessingResult.Fail("The AI model would produce an image above the 120 megapixel safety limit at its native scale. Resize the source or use traditional upscaling first.");
 
         source.Depth = 8;
         var sourceBgra = source.ToByteArray(MagickFormat.Bgra);
@@ -440,6 +463,8 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         var warnings = new List<string>();
         if (hadHighDepth)
             warnings.Add("The AI model processes 8-bit RGB, so the source precision was reduced to 8 bits per channel.");
+        if (hadIccProfile)
+            warnings.Add("The source was converted to sRGB 8-bit for inference, so its ICC profile was not copied to the output.");
         if (alphaIsMeaningful)
             warnings.Add("The alpha channel is preserved, but AI models process RGB only; colour bleed near transparent edges is possible.");
         if (descriptor.FixedInputWidth > 0)
@@ -452,7 +477,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         ExecutionProviderKind actualProvider = ExecutionProviderKind.Cpu;
         var tileSize = 0;
 
-        await _inferenceGate.WaitAsync(cancellationToken);
+        await SharedInferenceGate.WaitAsync(cancellationToken);
         try
         {
             foreach (var provider in attempts)
@@ -464,7 +489,6 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                 {
                     progress.Report(ProcessingProgress.Percent(0.04, $"Loading model · {ProviderName(provider)}…"));
                     var holder = await GetSessionAsync(modelPath, provider, cancellationToken);
-                    holder.BeginUse();
                     try
                     {
                         aiResult = await Task.Run(() => RunTiledInference(holder, sourceBgra, width, height, descriptor.ScaleFactor,
@@ -496,7 +520,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         }
         finally
         {
-            _inferenceGate.Release();
+            SharedInferenceGate.Release();
         }
 
         if (aiResult is null)
@@ -518,7 +542,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
         var format = FormatCatalog.FindById(request.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output format is unknown.");
-        CopyProfiles(source, output, settings);
+        CopyProfiles(source, output, settings, stripIccProfile: true);
         if (!format.SupportsAlpha || !settings.PreserveAlpha)
         {
             output.BackgroundColor = new MagickColor(settings.BackgroundColor);
@@ -574,7 +598,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         var errors = new List<string>();
         AiTiledResult? result = null;
         var actualProvider = ExecutionProviderKind.Cpu;
-        await _inferenceGate.WaitAsync(cancellationToken);
+        await SharedInferenceGate.WaitAsync(cancellationToken);
         try
         {
             foreach (var provider in attempts)
@@ -584,7 +608,6 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                 {
                     progress.Report(ProcessingProgress.Percent(0.04, $"Loading {descriptor.Name} · {ProviderName(provider)}…"));
                     var holder = await GetSessionAsync(modelPath, provider, cancellationToken);
-                    holder.BeginUse();
                     try
                     {
                         result = await Task.Run(() => RunFixedTileInference(holder, sourceBgra, width, height,
@@ -613,7 +636,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         }
         finally
         {
-            _inferenceGate.Release();
+            SharedInferenceGate.Release();
         }
 
         if (result is null)
@@ -633,7 +656,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
         var format = FormatCatalog.FindById(request.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output format is unknown.");
-        CopyProfiles(source, output, settings);
+        CopyProfiles(source, output, settings, stripIccProfile: true);
         if (!format.SupportsAlpha || !settings.PreserveAlpha)
         {
             output.BackgroundColor = new MagickColor(settings.BackgroundColor);
@@ -653,6 +676,8 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         if (!verification.IsValid) return ProcessingResult.Fail(verification.Summary, verification.Details);
         if (hadHighDepth)
             warnings.Add("SwinIR processes 8-bit RGB, so the source precision was reduced to 8 bits per channel.");
+        if (source.HasProfile("icc"))
+            warnings.Add("The source was converted to sRGB 8-bit for inference, so its ICC profile was not copied to the output.");
         warnings.Add($"{descriptor.Name} executed on {ProviderName(actualProvider)} with fixed " +
                      $"{descriptor.FixedInputWidth}×{descriptor.FixedInputHeight} tiles.");
         var finalVerification = verification with
@@ -753,9 +778,11 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
     {
         if (descriptor.RuntimeId is not { } runtimeId)
             return ProcessingResult.Fail("The NCNN runtime identifier is missing.");
-        var runtime = _ncnn.GetInstalled(runtimeId);
-        if (runtime is null)
-            return ProcessingResult.Fail("The selected NCNN runtime is not installed. Open AI Models to install it.");
+        // SDR-01: re-verify the runtime integrity manifest before executing
+        // it; never launch on cached startup validity.
+        var runtime = await _ncnn.ValidateAsync(runtimeId, cancellationToken);
+        if (runtime is null || !runtime.IsValid)
+            return ProcessingResult.Fail("The selected NCNN runtime failed its integrity check and will not be started. Reinstall it from AI Models.", runtime?.ValidationError);
         var modelDirectory = Path.Combine(runtime.InstallDirectory,
             (descriptor.ModelDirectoryName ?? "").Replace('/', Path.DirectorySeparatorChar));
         if (!Directory.Exists(modelDirectory))
@@ -772,6 +799,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             if (source.Width * source.Height > 40_000_000)
                 return ProcessingResult.Fail("The source image is too large for AI upscaling. Resize it or use traditional upscaling first.");
             var hadHighDepth = source.Depth > 8;
+            var hadIccProfile = source.HasProfile("icc");
             source.Depth = 8;
             source.ColorSpace = ColorSpace.sRGB;
             var width = (int)source.Width;
@@ -780,16 +808,26 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             if ((long)targetWidth * targetHeight > 120_000_000)
                 return ProcessingResult.Fail("The output image would exceed the 120 megapixel safety limit.");
 
-            var hasAlpha = source.HasAlpha && !source.IsOpaque;
+            // BUG-7: distinguish "has an alpha channel" from "alpha varies".
+            // An opaque-but-present channel must survive to encoding (as in
+            // the ONNX paths, which use source.HasAlpha), or verification
+            // fails. The NCNN subprocess itself only needs RGB for opaque
+            // alpha, so the temporary input stays PNG24 in that case.
+            var hasAlpha = source.HasAlpha;
+            var alphaIsMeaningful = hasAlpha && !source.IsOpaque;
             using (var input = new MagickImage(source))
             {
-                input.Write(tempInput, hasAlpha ? MagickFormat.Png32 : MagickFormat.Png24);
+                input.Write(tempInput, alphaIsMeaningful ? MagickFormat.Png32 : MagickFormat.Png24);
             }
 
             var requestedScale = settings.ScaleFactor <= 0 ? descriptor.ScaleFactor : settings.ScaleFactor;
             var cliScale = descriptor.SupportedScales.Count == 0 || descriptor.SupportedScales.Contains(requestedScale)
                 ? requestedScale
                 : descriptor.ScaleFactor;
+            // IMG-03: NCNN runs at cliScale regardless of the requested target
+            // size; guard the actual allocation scale too.
+            if ((long)width * height * cliScale * cliScale > 120_000_000)
+                return ProcessingResult.Fail("The AI model would produce an image above the 120 megapixel safety limit at its native scale. Resize the source or use traditional upscaling first.");
             var noise = settings.NoiseLevel ?? descriptor.DefaultNoiseLevel;
             if (descriptor.SupportedNoiseLevels.Count > 0 && !descriptor.SupportedNoiseLevels.Contains(noise))
                 noise = descriptor.DefaultNoiseLevel;
@@ -798,7 +836,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             var tile = Math.Clamp(settings.TileSize, 0, 2048);
             progress.Report(ProcessingProgress.Percent(0.08, $"Starting {descriptor.Name}…"));
 
-            var run = await RunNcnnProcessAsync(runtime, modelDirectory, tempInput, tempOutput,
+            var run = await RunNcnnUnderGateAsync(runtime, modelDirectory, tempInput, tempOutput,
                 cliScale, noise, useCpu ? -1 : 0, tile, progress, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (run.Result.WasCancelled) throw new OperationCanceledException(cancellationToken);
@@ -808,7 +846,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                 warnings.Add("GPU inference failed; the NCNN runtime was retried on the CPU.");
                 progress.Report(ProcessingProgress.Percent(0.18, "GPU unavailable; retrying on CPU…"));
                 try { if (File.Exists(tempOutput)) File.Delete(tempOutput); } catch { }
-                run = await RunNcnnProcessAsync(runtime, modelDirectory, tempInput, tempOutput,
+                run = await RunNcnnUnderGateAsync(runtime, modelDirectory, tempInput, tempOutput,
                     cliScale, noise, -1, tile, progress, cancellationToken);
                 useCpu = true;
             }
@@ -831,11 +869,17 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
             var aiResult = new AiTiledResult(ncnnOutput.ToByteArray(MagickFormat.Bgra),
                 (int)ncnnOutput.Width, (int)ncnnOutput.Height);
-            if (hasAlpha)
+            if (alphaIsMeaningful)
             {
                 var sourceAlpha = ExtractAlpha(source.ToByteArray(MagickFormat.Bgra), width, height);
                 var alpha = ResizeAlpha(sourceAlpha, width, height, aiResult.Width, aiResult.Height);
                 for (var i = 0; i < alpha.Length; i++) aiResult.Bgra[i * 4 + 3] = alpha[i];
+            }
+            else if (hasAlpha)
+            {
+                // NCNN returns an RGB PNG; synthesize the opaque alpha the
+                // source carried so the channel is preserved, not dropped.
+                for (var i = 3; i < aiResult.Bgra.Length; i += 4) aiResult.Bgra[i] = 255;
             }
 
             using var output = CreateOutputImage(aiResult, hasAlpha);
@@ -844,7 +888,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
             var format = FormatCatalog.FindById(request.OutputFormatId);
             if (format is null) return ProcessingResult.Fail("The output format is unknown.");
-            CopyProfiles(source, output, settings);
+            CopyProfiles(source, output, settings, stripIccProfile: true);
             if (!format.SupportsAlpha || !settings.PreserveAlpha)
             {
                 output.BackgroundColor = new MagickColor(settings.BackgroundColor);
@@ -864,12 +908,23 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             if (!verification.IsValid) return ProcessingResult.Fail(verification.Summary, verification.Details);
             if (hadHighDepth)
                 warnings.Add("The NCNN model processes 8-bit RGB, so the source precision was reduced to 8 bits per channel.");
+            if (hadIccProfile)
+                warnings.Add("The source was converted to sRGB 8-bit for inference, so its ICC profile was not copied to the output.");
             if (settings.ExecutionProvider == ExecutionProviderKind.DirectML)
                 warnings.Add("NCNN uses Vulkan rather than DirectML; the selected GPU path was used through Vulkan.");
             if (requestedScale > 0 && cliScale != requestedScale)
                 warnings.Add($"The model ran at its native {cliScale}× scale and the result was resized to {requestedScale}×.");
             var providerName = useCpu ? "CPU" : run.Device;
-            warnings.Add($"{descriptor.Name} executed through NCNN/Vulkan on {providerName}.");
+            if (!useCpu && providerName == "unknown")
+            {
+                // IMG-06: the runtime reported no device; say so instead of
+                // claiming a specific GPU was used.
+                warnings.Add($"{descriptor.Name} executed through NCNN/Vulkan, but the runtime did not report a device name, so the actual device is unknown.");
+            }
+            else
+            {
+                warnings.Add($"{descriptor.Name} executed through NCNN/Vulkan on {providerName}.");
+            }
             var finalVerification = verification with
             {
                 Summary = $"{verification.Summary} · NCNN/{providerName}",
@@ -901,6 +956,25 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         {
             try { if (File.Exists(tempInput)) File.Delete(tempInput); } catch { }
             try { if (File.Exists(tempOutput)) File.Delete(tempOutput); } catch { }
+        }
+    }
+
+    // IMG-16: NCNN subprocesses run under the shared inference gate like
+    // every ONNX Run, so GPU work never overlaps across engines.
+    private async Task<(ProcessResult Result, string Device)> RunNcnnUnderGateAsync(
+        InstalledNcnnRuntime runtime, string modelDirectory, string inputPath, string outputPath,
+        int scale, int noise, int gpuId, int tile, IProgress<ProcessingProgress> progress,
+        CancellationToken cancellationToken)
+    {
+        await SharedInferenceGate.WaitAsync(cancellationToken);
+        try
+        {
+            return await RunNcnnProcessAsync(runtime, modelDirectory, inputPath, outputPath,
+                scale, noise, gpuId, tile, progress, cancellationToken);
+        }
+        finally
+        {
+            SharedInferenceGate.Release();
         }
     }
 
@@ -947,7 +1021,8 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                     "NCNN processing…"));
         }, cancellationToken);
 
-        return (result, device ?? (gpuId < 0 ? "CPU" : "Vulkan GPU"));
+        // IMG-06: never guess a device the runtime did not report.
+        return (result, device ?? (gpuId < 0 ? "CPU" : "unknown"));
     }
 
     public async Task<FrameUpscaleResult> UpscaleFrameAsync(byte[] rgb24, int width, int height,
@@ -1001,10 +1076,9 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             try
             {
                 var holder = await GetSessionAsync(modelPath, attempt, cancellationToken);
-                holder.BeginUse();
                 try
                 {
-                    await _inferenceGate.WaitAsync(cancellationToken);
+                    await SharedInferenceGate.WaitAsync(cancellationToken);
                     try
                     {
                         var result = await Task.Run(() => RunTiledInference(holder, bgra, width, height,
@@ -1029,7 +1103,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                     }
                     finally
                     {
-                        _inferenceGate.Release();
+                        SharedInferenceGate.Release();
                     }
                 }
                 finally
@@ -1067,14 +1141,20 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             if (!string.Equals(formatId, request.OutputFormatId, StringComparison.OrdinalIgnoreCase))
                 return VerificationResult.Fail($"The output format is {formatId ?? image.Format.ToString()}, expected {request.OutputFormatId}.");
 
-            if (request.Settings is UpscaleSettings settings && request.InputInfo is { Width: > 0, Height: > 0 } input)
+            if (request.Settings is UpscaleSettings settings)
             {
-                var (expectedWidth, expectedHeight) = CalculateTargetDimensions(input.Width.Value, input.Height.Value, settings);
-                if ((int)image.Width != expectedWidth || (int)image.Height != expectedHeight)
-                    return VerificationResult.Fail(
-                        $"The output is {image.Width} × {image.Height}, expected {expectedWidth} × {expectedHeight}.");
-                if (input.HasAlpha && settings.PreserveAlpha && !image.HasAlpha)
-                    return VerificationResult.Fail("The source had transparency, but the output has no alpha channel.");
+                // IMG-12: derive expected geometry from the actual input
+                // file (ping) when InputInfo is absent/stale.
+                var inputGeometry = ResolveInputGeometry(request);
+                if (inputGeometry.Width > 0 && inputGeometry.Height > 0)
+                {
+                    var (expectedWidth, expectedHeight) = CalculateTargetDimensions(inputGeometry.Width, inputGeometry.Height, settings);
+                    if ((int)image.Width != expectedWidth || (int)image.Height != expectedHeight)
+                        return VerificationResult.Fail(
+                            $"The output is {image.Width} × {image.Height}, expected {expectedWidth} × {expectedHeight}.");
+                    if (inputGeometry.HasAlpha && settings.PreserveAlpha && !image.HasAlpha)
+                        return VerificationResult.Fail("The source had transparency, but the output has no alpha channel.");
+                }
             }
 
             var info = new MediaInfo
@@ -1095,10 +1175,46 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             return VerificationResult.Ok(info,
                 $"{info.FormatName} · {info.Width} × {info.Height} · {FormatBytes(info.FileSizeBytes)}");
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return VerificationResult.Fail("The output image could not be reopened.", details: ex.ToString());
         }
+    }
+
+    // IMG-12: input geometry for verification - InputInfo when present,
+    // otherwise a header ping of the actual input file (first frame,
+    // orientation-swapped like TryInspectAsync, any-frame alpha).
+    private static (int Width, int Height, bool HasAlpha) ResolveInputGeometry(ProcessingRequest request)
+    {
+        if (request.InputInfo is { Width: > 0, Height: > 0 } info)
+            return (info.Width.Value, info.Height.Value, info.HasAlpha);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(request.InputPath) && File.Exists(request.InputPath))
+            {
+                using var collection = new MagickImageCollection();
+                collection.Ping(request.InputPath);
+                if (collection.Count > 0)
+                {
+                    var first = collection[0];
+                    var width = (int)first.Width;
+                    var height = (int)first.Height;
+                    if (first.Orientation is Orientation.LeftTop or Orientation.RightTop
+                        or Orientation.RightBottom or Orientation.LeftBottom)
+                        (width, height) = (height, width);
+                    return (width, height, collection.Any(f => f.HasAlpha));
+                }
+            }
+        }
+        catch
+        {
+            // Fall through: no geometry, dimension check is skipped.
+        }
+        return (0, 0, false);
     }
 
     public async Task<string?> CreateThumbnailAsync(string inputPath, string outputPath, int maxSize,
@@ -1123,6 +1239,93 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         }, cancellationToken);
     }
 
+    // IMG-09: subprocess validation via the bundled CLI host
+    // (cli/pixelforge.exe validate-model ...). Returns null only when no
+    // host is present (dev runs without a CLI publish) or the host cannot
+    // be launched; a host that ran and crashed or reported failure fails
+    // closed — the in-process path below is the fallback, still gated.
+    private async Task<ModelValidationResult?> TryValidateModelSubprocessAsync(
+        string modelPath, ModelDescriptor descriptor, CancellationToken cancellationToken)
+    {
+        var hostExe = ResolveValidationHostExe();
+        if (hostExe is null) return null;
+        var kind = descriptor.Task == ModelTask.FrameInterpolation ? "interpolation" : "upscale";
+        using var validationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        validationCts.CancelAfter(ModelValidationTimeout);
+        try
+        {
+            using var gateLease = await SharedInferenceGate.AcquireAsync(validationCts.Token);
+            var result = await _processRunner.RunAsync(new ProcessRequest
+            {
+                FileName = hostExe,
+                Arguments =
+                [
+                    "validate-model", modelPath, kind,
+                    descriptor.FixedInputWidth.ToString(CultureInfo.InvariantCulture),
+                    descriptor.FixedInputHeight.ToString(CultureInfo.InvariantCulture),
+                    descriptor.ScaleFactor.ToString(CultureInfo.InvariantCulture),
+                    descriptor.MinimumInputSize.ToString(CultureInfo.InvariantCulture)
+                ],
+                Timeout = ModelValidationTimeout,
+                MaxCapturedLines = 50
+            }, validationCts.Token);
+
+            if (result.WasCancelled)
+                return ModelValidationResult.Fail(
+                    $"Model validation timed out after {ModelValidationTimeout.TotalSeconds:0} seconds (waiting for the inference gate or running the smoke test).");
+
+            var line = result.StandardOutput.Split('\n')
+                .Select(l => l.Trim())
+                .LastOrDefault(l => l.StartsWith("PFVALIDATE:", StringComparison.Ordinal));
+            if (line is null)
+            {
+                _logger.LogWarning("Model validation host exited {ExitCode} without a verdict for {Model}; rejecting the model", result.ExitCode, modelPath);
+                return ModelValidationResult.Fail("The model validation host crashed or exited unexpectedly; the model was rejected.",
+                    result.StandardError.Length > 800 ? result.StandardError[^800..] : result.StandardError);
+            }
+            if (result.ExitCode is not (0 or 1)) return null; // unrecognized host build: fall back
+
+            using var doc = JsonDocument.Parse(line["PFVALIDATE:".Length..]);
+            var root = doc.RootElement;
+            var ok = root.TryGetProperty("ok", out var okProp) && okProp.GetBoolean();
+            var error = root.TryGetProperty("error", out var e) ? e.GetString() ?? "" : "";
+            var detail = root.TryGetProperty("detail", out var d) ? d.GetString() ?? "" : "";
+            if (ok)
+            {
+                var input = root.TryGetProperty("input", out var i) ? i.GetString() ?? "" : "";
+                var output = root.TryGetProperty("output", out var o) ? o.GetString() ?? "" : "";
+                return ModelValidationResult.Ok(descriptor.ScaleFactor, input, output);
+            }
+            return ModelValidationResult.Fail(error, detail);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return ModelValidationResult.Fail(
+                $"Model validation timed out after {ModelValidationTimeout.TotalSeconds:0} seconds (waiting for the inference gate or running the smoke test).");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Subprocess model validation could not run; falling back to in-process validation");
+            return null;
+        }
+    }
+
+    private static string? ResolveValidationHostExe()
+    {
+        // Only the cli\ subfolder layout is a valid host. A bare
+        // "pixelforge.exe" candidate would match this app's own apphost
+        // (PixelForge.exe, case-insensitive filesystem): launching it as
+        // the validation host just single-instance-redirects and exits 0
+        // with no verdict, failing every model download closed. With no
+        // cli\ host present, callers fall back to in-process validation.
+        var candidate = Path.Combine(AppContext.BaseDirectory, "cli", "pixelforge.exe");
+        return File.Exists(candidate) ? candidate : null;
+    }
+
     public async Task<ModelValidationResult> ValidateAsync(string modelPath, ModelDescriptor descriptor,
         CancellationToken cancellationToken = default)
     {
@@ -1143,13 +1346,29 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             return ModelValidationResult.Fail("The model file is too small to be a valid ONNX model.");
         if (!_cpuAvailable && !_directMlAvailable)
             return ModelValidationResult.Fail(_aiRuntimeError ?? "ONNX Runtime is unavailable.");
+        // IMG-09: prefer subprocess validation (bundled CLI host) so a
+        // native crash vetting an untrusted model stays in the child.
+        var subprocessResult = await TryValidateModelSubprocessAsync(modelPath, descriptor, cancellationToken);
+        if (subprocessResult is not null) return subprocessResult;
+
         if (descriptor.Task == ModelTask.FrameInterpolation)
             return await _rife.ValidateModelAsync(modelPath, descriptor, cancellationToken);
 
         try
         {
+            // IMG-09: validation smoke Runs take the shared inference gate
+            // under a strict timeout, with the token checked before/after
+            // session creation and the Run. A single native Run cannot be
+            // interrupted mid-flight (subprocess isolation is a HANDOFF to
+            // the Cli/host slice); the tiny smoke input bounds its length
+            // and a timeout firing during it discards the result.
+            using var validationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            validationCts.CancelAfter(ModelValidationTimeout);
+            using var gateLease = await SharedInferenceGate.AcquireAsync(validationCts.Token);
+            validationCts.Token.ThrowIfCancellationRequested();
             using var session = CreateSession(modelPath, ExecutionProviderKind.Cpu, out var inputName, out var outputName,
                 out var inputDims, out var outputDims);
+            validationCts.Token.ThrowIfCancellationRequested();
             var fixedInput = descriptor.FixedInputWidth > 0 && descriptor.FixedInputHeight > 0;
             if (!IsDynamicInput(inputDims) && !fixedInput)
                 return ModelValidationResult.Fail("The model requires a fixed input size and no fixed-tile profile is defined.",
@@ -1168,7 +1387,9 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             var data = new float[3 * testSize * testSize];
             Array.Fill(data, 0.5f);
             var tensor = new DenseTensor<float>(data, [1, 3, testSize, testSize]);
+            validationCts.Token.ThrowIfCancellationRequested();
             using var results = session.Run([NamedOnnxValue.CreateFromTensor(inputName, tensor)], [outputName]);
+            validationCts.Token.ThrowIfCancellationRequested();
             var output = results.First().AsTensor<float>();
             var dims = output.Dimensions.ToArray();
             if (dims.Length != 4 || dims[2] != testSize * descriptor.ScaleFactor || dims[3] != testSize * descriptor.ScaleFactor)
@@ -1186,6 +1407,15 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
             }
 
             return ModelValidationResult.Ok(descriptor.ScaleFactor, FormatShape(inputDims), FormatShape(dims));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return ModelValidationResult.Fail(
+                $"Model validation timed out after {ModelValidationTimeout.TotalSeconds:0} seconds (waiting for the inference gate or running the smoke test).");
         }
         catch (Exception ex)
         {
@@ -1221,18 +1451,26 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                 var y1 = Math.Min(height, coreY + coreH + overlap);
                 var tileW = x1 - x0;
                 var tileH = y1 - y0;
-                var plane = tileW * tileH;
+                // IMG-18: edge tiles shrink after overlap cropping (down to
+                // a few px); replicate-pad right/bottom to the minimum
+                // model input size so dynamic graphs that reject tiny
+                // inputs still run. Core offsets below are unchanged.
+                var paddedTileW = Math.Max(tileW, MinimumTileSize);
+                var paddedTileH = Math.Max(tileH, MinimumTileSize);
+                var plane = paddedTileW * paddedTileH;
                 var count = plane * 3;
                 var buffer = ArrayPool<float>.Shared.Rent(count);
                 try
                 {
-                    for (var y = 0; y < tileH; y++)
+                    for (var y = 0; y < paddedTileH; y++)
                     {
-                        var sourceRow = (y0 + y) * width * 4;
-                        var destRow = y * tileW;
-                        for (var x = 0; x < tileW; x++)
+                        var sourceY = Math.Clamp(y0 + y, 0, height - 1);
+                        var sourceRow = sourceY * width * 4;
+                        var destRow = y * paddedTileW;
+                        for (var x = 0; x < paddedTileW; x++)
                         {
-                            var sourceIndex = sourceRow + (x0 + x) * 4;
+                            var sourceX = Math.Clamp(x0 + x, 0, width - 1);
+                            var sourceIndex = sourceRow + sourceX * 4;
                             var destIndex = destRow + x;
                             buffer[destIndex] = sourceBgra[sourceIndex + 2] / 255f;
                             buffer[plane + destIndex] = sourceBgra[sourceIndex + 1] / 255f;
@@ -1240,17 +1478,19 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                         }
                     }
 
-                    var tensor = new DenseTensor<float>(buffer.AsMemory(0, count), [1, 3, tileH, tileW]);
+                    var tensor = new DenseTensor<float>(buffer.AsMemory(0, count), [1, 3, paddedTileH, paddedTileW]);
+                    // IMG-10: a single native Run cannot be interrupted; the
+                    // token is honoured between tiles.
                     using var results = holder.Session.Run([NamedOnnxValue.CreateFromTensor(holder.InputName, tensor)],
                         [holder.OutputName]);
                     var outputTensor = results.First().AsTensor<float>();
                     var dims = outputTensor.Dimensions.ToArray();
-                    if (dims.Length != 4 || dims[2] != tileH * scale || dims[3] != tileW * scale)
+                    if (dims.Length != 4 || dims[2] != paddedTileH * scale || dims[3] != paddedTileW * scale)
                         throw new InvalidOperationException(
                             $"The model returned an unexpected tensor shape: {FormatShape(dims)}.");
 
-                    var outW = tileW * scale;
-                    var outH = tileH * scale;
+                    var outW = paddedTileW * scale;
+                    var outH = paddedTileH * scale;
                     var outPlane = outW * outH;
                     var dense = outputTensor as DenseTensor<float>;
                     var span = dense is not null ? dense.Buffer.Span : Span<float>.Empty;
@@ -1348,22 +1588,33 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         return Math.Clamp(overlap, 0, Math.Max(0, tileSize / 2 - 1));
     }
 
+    // IMG-01: returns a holder with a use already acquired (TryBeginUse);
+    // callers must pair with EndUse. Eviction/removal/cleanup/engine disposal
+    // use RequestDispose so a holder queued on the inference gate or mid-Run
+    // is never disposed under its user; disposal defers to the last EndUse
+    // (mirrors ImageToolsEngine.BackgroundSessionHolder).
     private async Task<SessionHolder> GetSessionAsync(string modelPath, ExecutionProviderKind provider,
         CancellationToken cancellationToken)
     {
+        if (_disposed) throw new ObjectDisposedException(nameof(UpscalingEngine));
         var ticks = File.GetLastWriteTimeUtc(modelPath).Ticks;
         var key = new SessionKey(modelPath, ticks, provider);
-        if (_sessions.TryGetValue(key, out var existing))
+        if (_sessions.TryGetValue(key, out var existing) && existing.TryBeginUse())
             return existing;
 
         await _sessionGate.WaitAsync(cancellationToken);
         try
         {
-            if (_sessions.TryGetValue(key, out existing)) return existing;
+            if (_disposed) throw new ObjectDisposedException(nameof(UpscalingEngine));
+            if (_sessions.TryGetValue(key, out existing))
+            {
+                if (existing.TryBeginUse()) return existing;
+                _sessions.TryRemove(key, out _);
+            }
             foreach (var oldKey in _sessions.Keys.Where(k => k.Provider == provider &&
                          string.Equals(k.Path, modelPath, StringComparison.OrdinalIgnoreCase) && k != key).ToList())
             {
-                if (_sessions.TryRemove(oldKey, out var old)) old.Dispose();
+                if (_sessions.TryRemove(oldKey, out var old)) old.RequestDispose();
             }
 
             var holder = await Task.Run(() =>
@@ -1372,7 +1623,13 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
                     out _, out _);
                 return new SessionHolder(key, session, inputName, outputName);
             }, cancellationToken);
+            if (_disposed)
+            {
+                holder.RequestDispose();
+                throw new ObjectDisposedException(nameof(UpscalingEngine));
+            }
             _sessions[key] = holder;
+            holder.TryBeginUse();
             return holder;
         }
         finally
@@ -1432,7 +1689,9 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         foreach (var key in _sessions.Keys.Where(k => k.Provider == provider &&
                      string.Equals(k.Path, modelPath, StringComparison.OrdinalIgnoreCase)).ToList())
         {
-            if (_sessions.TryRemove(key, out var holder)) holder.Dispose();
+            // IMG-01: deferred; the failing caller (and any queued second
+            // caller) may still hold a use on this holder.
+            if (_sessions.TryRemove(key, out var holder)) holder.RequestDispose();
         }
     }
 
@@ -1443,7 +1702,7 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         {
             if (holder.IsIdleSince(cutoff) && _sessions.TryRemove(key, out var removed))
             {
-                removed.Dispose();
+                removed.RequestDispose(); // IMG-01: deferred (idle-checked, but never dispose under a user)
                 _logger.LogDebug("Released idle AI model session {Model} {Provider}", key.Path, key.Provider);
             }
         }
@@ -1465,9 +1724,17 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         }
     }
 
-    private static void CopyProfiles(MagickImage source, MagickImage target, UpscaleSettings settings)
+    // IMG-15: when pixels were forced to sRGB8 for inference, the source
+    // ICC profile no longer describes them - strip it from the output
+    // instead of copying it verbatim (double-tagging shifts colours).
+    private static void CopyProfiles(MagickImage source, MagickImage target, UpscaleSettings settings,
+        bool stripIccProfile = false)
     {
-        if (settings.PreserveIccProfile)
+        if (stripIccProfile)
+        {
+            try { target.RemoveProfile("icc"); } catch { }
+        }
+        else if (settings.PreserveIccProfile)
         {
             try
             {
@@ -1610,11 +1877,14 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
     public void Dispose()
     {
+        _disposed = true;
         _sessionCleanup.Dispose();
-        foreach (var holder in _sessions.Values) holder.Dispose();
+        // IMG-01: request-only disposal; in-flight/queued uses finish first.
+        foreach (var holder in _sessions.Values) holder.RequestDispose();
         _sessions.Clear();
         _sessionGate.Dispose();
-        _inferenceGate.Dispose();
+        // SharedInferenceGate is process-wide; disposing it here would
+        // break RifeInterpolator and any later engine instance, so we never do.
     }
 
     private readonly record struct SessionKey(string Path, long Ticks, ExecutionProviderKind Provider);
@@ -1623,8 +1893,11 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
 
     private sealed class SessionHolder : IDisposable
     {
+        private readonly object _sync = new();
         private long _lastUsed = Environment.TickCount64;
         private int _useCount;
+        private bool _disposeRequested;
+        private bool _disposed;
 
         public SessionHolder(SessionKey key, InferenceSession session, string inputName, string outputName)
         {
@@ -1639,22 +1912,53 @@ public sealed class UpscalingEngine : IProcessingEngine, IModelValidator, IFrame
         public string InputName { get; }
         public string OutputName { get; }
 
-        public void BeginUse()
+        // IMG-01: atomic acquire used by GetSessionAsync (a separate
+        // BeginUse after lookup left a gap where eviction could dispose).
+        public bool TryBeginUse()
         {
-            Interlocked.Increment(ref _useCount);
-            Interlocked.Exchange(ref _lastUsed, Environment.TickCount64);
+            lock (_sync)
+            {
+                if (_disposed || _disposeRequested) return false;
+                _useCount++;
+                _lastUsed = Environment.TickCount64;
+                return true;
+            }
         }
 
         public void EndUse()
         {
-            Interlocked.Decrement(ref _useCount);
-            Interlocked.Exchange(ref _lastUsed, Environment.TickCount64);
+            bool dispose;
+            lock (_sync)
+            {
+                if (_useCount > 0) _useCount--;
+                _lastUsed = Environment.TickCount64;
+                dispose = _useCount == 0 && _disposeRequested && !_disposed;
+                if (dispose) _disposed = true;
+            }
+            if (dispose) Session.Dispose();
         }
 
-        public bool IsIdleSince(long cutoff) =>
-            Volatile.Read(ref _useCount) == 0 && Volatile.Read(ref _lastUsed) < cutoff;
+        public bool IsIdleSince(long cutoff)
+        {
+            lock (_sync)
+            {
+                return _useCount == 0 && !_disposeRequested && _lastUsed < cutoff;
+            }
+        }
 
-        public void Dispose() => Session.Dispose();
+        public void RequestDispose()
+        {
+            bool dispose;
+            lock (_sync)
+            {
+                _disposeRequested = true;
+                dispose = _useCount == 0 && !_disposed;
+                if (dispose) _disposed = true;
+            }
+            if (dispose) Session.Dispose();
+        }
+
+        public void Dispose() => RequestDispose();
     }
 }
 
@@ -1694,6 +1998,18 @@ public static class UpscaleFormatMap
 
     public static MagickFormat? ToMagick(string formatId) =>
         ToMagickMap.TryGetValue(formatId, out var format) ? format : null;
+
+    // IMG-17: writable-output predicate shared by Probe/Validate/Process:
+    // svg/heic/psd are excluded even when the Magick build could encode
+    // them, matching ImageEngine/ImageTools policy.
+    public static bool CanWrite(string formatId)
+    {
+        var format = ToMagick(formatId);
+        if (format is null) return false;
+        if (formatId is "svg" or "heic" or "psd") return false;
+        var info = MagickNET.SupportedFormats.FirstOrDefault(f => f.Format == format);
+        return info?.SupportsWriting ?? false;
+    }
 
     public static string? ToId(MagickFormat format) =>
         FromMagickMap.TryGetValue(format, out var id) ? id :

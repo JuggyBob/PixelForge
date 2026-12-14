@@ -14,10 +14,12 @@ public sealed class JobValidationException : Exception
 
 public sealed class JobChangedEventArgs : EventArgs
 {
+    /// <summary>DOM-02: live job object (or a snapshot, if the publisher so chooses) — consumers must not assume isolation; see IJobService liveness contract. Snapshot under lock(job) before retaining.</summary>
     public required ProcessingJob Job { get; init; }
     public JobChangeKind Kind { get; init; }
 }
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum JobChangeKind
 {
     Added = 0,
@@ -28,6 +30,13 @@ public enum JobChangeKind
 
 public interface IJobService
 {
+    /// <summary>
+    /// DOM-02 liveness contract: LIVE job objects owned by the service, not
+    /// snapshots. Workers mutate job/item fields (including Items) under
+    /// lock(job); readers must either hold lock(job) while enumerating or
+    /// copy via ProcessingJob.Snapshot()/JobItem.Snapshot() under that lock.
+    /// Enumerating Items unlocked races worker mutation.
+    /// </summary>
     IReadOnlyList<ProcessingJob> Jobs { get; }
     bool IsStarted { get; }
     event EventHandler<JobChangedEventArgs>? JobChanged;
@@ -37,6 +46,7 @@ public interface IJobService
     Task StopAsync(CancellationToken cancellationToken = default);
     Task<ValidationResult> ValidateAsync(JobRequest request, CancellationToken cancellationToken = default);
     Task<ProcessingJob> EnqueueAsync(JobRequest request, CancellationToken cancellationToken = default);
+    /// <summary>DOM-02: returns the LIVE job (see <see cref="Jobs"/> liveness contract); snapshot via ProcessingJob.Snapshot() under lock(job) before cross-thread use.</summary>
     ProcessingJob? GetJob(Guid jobId);
     Task CancelAsync(Guid jobId, CancellationToken cancellationToken = default);
     Task CancelItemAsync(Guid jobId, Guid itemId, CancellationToken cancellationToken = default);

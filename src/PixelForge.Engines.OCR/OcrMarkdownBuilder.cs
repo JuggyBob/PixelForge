@@ -1,4 +1,5 @@
 using System.Text;
+using PixelForge.Engines.Documents;
 
 namespace PixelForge.Engines.OCR;
 
@@ -266,10 +267,41 @@ internal static class OcrMarkdownBuilder
 
     private static bool LooksLikeHeading(string text)
     {
-        if (text.Length == 0) return false;
-        var letters = text.Count(char.IsLetter);
-        var upper = text.Count(char.IsUpper);
-        return letters > 0 && (upper >= letters * 0.6 || text.Length <= 80);
+        if (text.Length is 0 or > 100) return false;
+        var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length is 0 or > 12) return false;
+
+        // Sentence/clause endings (including comma/colon continuations) and
+        // bare trailing numbers (page numbers, years, amounts) are body-line
+        // traits, not headings. Trade-off: a genuine "Chapter 12" heading is
+        // rejected here and stays body text.
+        if (".!?,;:".Contains(text[^1]) || char.IsDigit(text[^1])) return false;
+
+        // Digit-list markers ("1. ...") are list items, handled by TryBullet.
+        if (words[0].Length >= 2 && char.IsDigit(words[0][0]) && words[0][^1] is '.' or ')')
+            return false;
+
+        var letters = 0;
+        var upper = 0;
+        var titleWords = 0;
+        var letterWords = 0;
+        foreach (var word in words)
+        {
+            var wordLetters = word.Where(char.IsLetter).ToList();
+            if (wordLetters.Count == 0) continue;
+            letterWords++;
+            letters += wordLetters.Count;
+            upper += wordLetters.Count(char.IsUpper);
+            if (char.IsUpper(wordLetters[0])) titleWords++;
+        }
+
+        if (letters == 0) return false;
+
+        // Require real heading signals: mostly-uppercase text or mostly
+        // title-cased words. (Previously any line up to 80 chars qualified,
+        // so modestly taller body lines became headings.)
+        return upper >= letters * 0.5 ||
+               (letterWords > 0 && titleWords >= letterWords * 0.6);
     }
 
     private static bool TryBullet(string text, out string content)
@@ -296,14 +328,9 @@ internal static class OcrMarkdownBuilder
     private static string NormalizeLine(string text) =>
         string.Join(" ", text.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries));
 
-    private static string Escape(string text) =>
-        text.Replace("\\", "\\\\")
-            .Replace("`", "\\`")
-            .Replace("|", "\\|")
-            .Replace("*", "\\*")
-            .Replace("_", "\\_")
-            .Replace("[", "\\[")
-            .Replace("]", "\\]")
-            .Replace("<", "&lt;")
-            .Replace(">", "&gt;");
+    // DOC-04: delegate to the shared Documents escaper (single
+    // implementation, also used for PDF-extracted text) so line-start
+    // constructs ('#', '~~~', '===', >=4-space indent, lists) are covered
+    // identically here instead of in a drifting second copy.
+    private static string Escape(string text) => MarkdownEscaper.EscapeLine(text);
 }

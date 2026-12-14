@@ -108,14 +108,27 @@ public static class ContentFormatCatalog
     public static readonly IReadOnlyList<FormatDefinition> ArchiveFormats =
         [Zip, SevenZip, Tar, Gzip, Bzip2, Xz, Zstd];
 
-    public static readonly IReadOnlyList<FormatDefinition> All =
-        [.. DocumentFormats, .. EbookFormats, .. ArchiveFormats];
+    // Category lists overlap (e.g. Docx is both a document and an e-book format);
+    // All is the de-duplicated union, in first-occurrence order.
+    public static readonly IReadOnlyList<FormatDefinition> All = DocumentFormats
+        .Concat(EbookFormats)
+        .Concat(ArchiveFormats)
+        .DistinctBy(f => f.Id, StringComparer.OrdinalIgnoreCase)
+        .ToList();
 
+    /// <summary>
+    /// DOM-08 lookup contract (shared normalization: trim + OrdinalIgnoreCase,
+    /// leading dots stripped): exact Id first, then Aliases, then TechnicalId
+    /// (so "markdown" resolves to md and "gzip" to gz); first definition in
+    /// catalog order wins ties.
+    /// </summary>
     public static FormatDefinition? FindById(string? id)
     {
-        if (string.IsNullOrWhiteSpace(id)) return null;
-        var value = id.Trim().TrimStart('.');
-        return All.FirstOrDefault(f => string.Equals(f.Id, value, StringComparison.OrdinalIgnoreCase));
+        var value = CatalogLookup.NormalizeId(id)?.TrimStart('.');
+        if (value is null) return null;
+        return All.FirstOrDefault(f => string.Equals(f.Id, value, StringComparison.OrdinalIgnoreCase))
+               ?? All.FirstOrDefault(f => f.Aliases.Contains(value, StringComparer.OrdinalIgnoreCase))
+               ?? All.FirstOrDefault(f => string.Equals(f.TechnicalId, value, StringComparison.OrdinalIgnoreCase));
     }
 
     public static FormatDefinition? FindByExtension(string? extension)

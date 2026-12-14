@@ -17,7 +17,14 @@ public static class ShellActivationService
         string user;
         try { user = WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName; }
         catch { user = Environment.UserName; }
-        return "PixelForge.Activation.v1." + user.Replace('\\', '_');
+        // PRE-18: session-qualify the pipe name to align with the Local\
+        // (per-logon-session) single-instance mutex scope in App.xaml.cs.
+        // Two instances in different sessions can then never collide on one
+        // machine-wide pipe while both believing they are primary.
+        var sessionId = 0;
+        try { sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId; }
+        catch { }
+        return $"PixelForge.Activation.v1.s{sessionId}." + user.Replace('\\', '_');
     }
 
     private static PipeSecurity CreatePipeSecurity()
@@ -33,10 +40,11 @@ public static class ShellActivationService
         return security;
     }
 
-    public static void StartServer(Action<string[]> onActivated)
+    public static void StartServer(Action<string[]> onActivated, Action<string>? log = null)
     {
         _ = Task.Run(async () =>
         {
+            var consecutiveFailures = 0;
             while (true)
             {
                 try
@@ -48,24 +56,35 @@ public static class ShellActivationService
                     var builder = new StringBuilder();
                     var buffer = new char[8192];
                     int read;
-                    while ((read = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                    // PRE-18: a stalled same-user client must not block the
+                    // single-instance server forever; bound each read.
+                    using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    while ((read = await reader.ReadAsync(buffer.AsMemory(), readTimeout.Token).AsTask().ConfigureAwait(false)) > 0)
                     {
                         builder.Append(buffer, 0, read);
                         if (builder.Length > MaxMessageChars)
                             throw new InvalidDataException("The activation request is too large.");
                     }
                     var args = JsonSerializer.Deserialize<string[]>(builder.ToString(), JsonOptions);
-                    if (args is { Length: > 0 and <= 256 } &&
+                    if (args is { Length: <= 256 } &&
                         args.All(arg => !string.IsNullOrWhiteSpace(arg) &&
                                         arg.Length <= 32768 &&
                                         !arg.Any(char.IsControl)))
                     {
                         onActivated(args);
                     }
+                    consecutiveFailures = 0;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    await Task.Delay(250);
+                    consecutiveFailures++;
+                    // PRE-18: logged, bounded exponential backoff instead of
+                    // a silent fixed 250 ms spin.
+                    var delayMs = (int)Math.Min(5000, 250 * Math.Pow(2, Math.Min(consecutiveFailures - 1, 4)));
+                    var message = $"Shell activation pipe error (attempt {consecutiveFailures}, retry in {delayMs} ms): {ex.Message}";
+                    try { log?.Invoke(message); } catch { }
+                    System.Diagnostics.Debug.WriteLine(message);
+                    await Task.Delay(delayMs);
                 }
             }
         });
@@ -73,7 +92,9 @@ public static class ShellActivationService
 
     public static async Task SendToRunningInstanceAsync(string[] args)
     {
-        if (args.Length == 0) return;
+        // PRE-02: even a bare relaunch (no args) must reach the running
+        // instance so it can raise its window; an empty activation is a
+        // valid "just activate" message.
         for (var attempt = 0; attempt < 8; attempt++)
         {
             try

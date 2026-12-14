@@ -7,6 +7,49 @@ public static class OcrModelCatalog
     private const string LicenseUrl = "https://github.com/PaddlePaddle/PaddleOCR/blob/main/LICENSE";
     private const string SourceUrl = "https://huggingface.co/PaddlePaddle";
 
+    // SDR-13: pinned SHA-256/size of the bundled PP-OCR dictionary files
+    // (src/PixelForge.Engines.OCR/Resources). OcrModelDescriptor carries
+    // only the dictionary file name, so the pins live here in the catalog,
+    // keyed by dictionary file name, and OcrModelManager enforces them on
+    // the install copy and whenever an installed model is hash-verified.
+    public static readonly OcrModelFile TinyDictionary = new()
+    {
+        FileName = "ppocrv6_tiny_dict.txt",
+        DownloadUrl = "",
+        SizeBytes = 34_060,
+        Sha256 = "2AF150BAB777D86FA1CE821F6A37EABEA90F1BB99AB9C41F031262E892A747BC"
+    };
+
+    public static readonly OcrModelFile SmallDictionary = new()
+    {
+        FileName = "ppocrv6_small_dict.txt",
+        DownloadUrl = "",
+        SizeBytes = 93_655,
+        Sha256 = "769E7FA79BB297B5F18D8DBD149E364A45BC61F2B3F574E5EA836F0B261C23A6"
+    };
+
+    public static readonly OcrModelFile MediumDictionary = new()
+    {
+        FileName = "ppocrv6_medium_dict.txt",
+        DownloadUrl = "",
+        SizeBytes = 93_655,
+        Sha256 = "769E7FA79BB297B5F18D8DBD149E364A45BC61F2B3F574E5EA836F0B261C23A6"
+    };
+
+    public static OcrModelFile? DictionaryFor(OcrModelDescriptor descriptor) =>
+        DictionaryForName(descriptor.DictionaryFileName);
+
+    public static OcrModelFile? DictionaryForName(string? dictionaryFileName)
+    {
+        if (string.Equals(dictionaryFileName, TinyDictionary.FileName, StringComparison.OrdinalIgnoreCase))
+            return TinyDictionary;
+        if (string.Equals(dictionaryFileName, SmallDictionary.FileName, StringComparison.OrdinalIgnoreCase))
+            return SmallDictionary;
+        if (string.Equals(dictionaryFileName, MediumDictionary.FileName, StringComparison.OrdinalIgnoreCase))
+            return MediumDictionary;
+        return null;
+    }
+
     public static readonly OcrModelDescriptor Tiny = new()
     {
         Id = "ppocrv6-tiny",
@@ -239,6 +282,12 @@ public static class OcrModelCatalog
     public static readonly IReadOnlyList<OcrModelDescriptor> All =
         [Tiny, Small, Medium, GlmOcr, MiniCpmOcr, XiaomiOcr];
 
-    public static OcrModelDescriptor? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id) ? null : All.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+    // DOM-08: shared normalization (trim + OrdinalIgnoreCase), Id-only.
+    public static OcrModelDescriptor? Find(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null
+            ? null
+            : All.FirstOrDefault(m => string.Equals(m.Id, value, StringComparison.OrdinalIgnoreCase));
+    }
 }

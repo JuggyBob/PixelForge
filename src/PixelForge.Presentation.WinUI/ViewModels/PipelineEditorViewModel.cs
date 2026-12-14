@@ -30,6 +30,25 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         Converters = { new JsonStringEnumConverter() }
     };
 
+    private static readonly TimeSpan UndoCoalesceWindow = TimeSpan.FromMilliseconds(300);
+
+    // OP-01: live editors register here so app shutdown can flush a pending
+    // debounced autosave instead of losing edits made inside the debounce
+    // window just before the window closed.
+    private static readonly object LiveEditorsGate = new();
+    private static readonly HashSet<PipelineEditorViewModel> LiveEditors = [];
+
+    public static async Task FlushLiveEditorsAsync()
+    {
+        PipelineEditorViewModel[] editors;
+        lock (LiveEditorsGate) editors = LiveEditors.ToArray();
+        foreach (var editor in editors)
+        {
+            try { await editor.FlushAsync(); }
+            catch { /* shutdown must not throw; editors report save failures themselves */ }
+        }
+    }
+
     private readonly IPipelineStore _store;
     private readonly IOperationSettingsSerializer _serializer;
     private readonly PipelineValidator _validator;
@@ -53,9 +72,11 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     private CancellationTokenSource? _validationCts;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private bool _suppressNodeEvents;
+    private bool _snapshotApplyInProgress;
     private bool _disposed;
     private DateTimeOffset _lastUndoAt;
     private string? _lastUndoKey;
+    private string? _lastUndoSnapshot;
     private string _saveStatusKey = "Saved";
     private PipelineValidationResult? _lastValidation;
     private PipelineRunSnapshot? _lastRun;
@@ -94,6 +115,7 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         RefreshLocalization();
         UpdateSaveStatus();
         _ = RefreshValidationAsync();
+        lock (LiveEditorsGate) LiveEditors.Add(this);
     }
 
     public IModelManager Models { get; }
@@ -130,8 +152,27 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public bool ShowSavedIndicator => IsSaved && !IsSaving && !SaveFailed;
     public bool ShowUnsavedIndicator => !IsSaved && !IsSaving && !SaveFailed;
 
-    public PipelineInputNodeViewModel InputNode =>
-        (PipelineInputNodeViewModel)Nodes.First(n => n.Kind == PipelineNodeKind.Input);
+    public PipelineInputNodeViewModel? InputNodeOrNull =>
+        Nodes.OfType<PipelineInputNodeViewModel>().FirstOrDefault();
+
+    // Null only for source-first pipelines where the user removed the
+    // Input node (generation supplies its own inputs). Prefer
+    // InputNodeOrNull with explicit handling at call sites.
+    public PipelineInputNodeViewModel InputNode => InputNodeOrNull!;
+
+    private PipelineInputNodeViewModel EnsureInputNode()
+    {
+        if (InputNodeOrNull is { } existing) return existing;
+        var created = new PipelineInputNodeViewModel(new PipelineNodeDefinition
+        {
+            Kind = PipelineNodeKind.Input,
+            X = LayoutStartX,
+            Y = LayoutY
+        }, _inspector, _thumbnails);
+        created.ConfigurationChanged += OnNodeConfigurationChanged;
+        Nodes.Add(created);
+        return created;
+    }
 
     public PipelineOutputNodeViewModel OutputNode =>
         (PipelineOutputNodeViewModel)Nodes.First(n => n.Kind == PipelineNodeKind.Output);
@@ -151,7 +192,8 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         get
         {
-            var result = new List<PipelineNodeViewModel> { InputNode };
+            var result = new List<PipelineNodeViewModel>();
+            if (InputNodeOrNull is not null) result.Add(InputNodeOrNull);
             result.AddRange(ActionChainNodes);
             result.Add(OutputNode);
             return result;
@@ -160,9 +202,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     public async Task InitializeAsync()
     {
-        if (!string.IsNullOrWhiteSpace(InputNode.FolderPath))
+        if (InputNodeOrNull is { } inputNode && !string.IsNullOrWhiteSpace(inputNode.FolderPath))
         {
-            await LoadFolderFilesAsync(InputNode.FolderPath, InputNode.Recursive);
+            await LoadFolderFilesAsync(inputNode.FolderPath, inputNode.Recursive);
         }
 
         await RefreshValidationAsync(force: true);
@@ -188,6 +230,10 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         var descriptor = PipelineActionRegistry.Find(actionId);
         if (descriptor is null) return;
+        // OP-22: re-check compatibility at insert time - the palette is
+        // rebuilt on GraphChanged, possibly mid-drag, so the card that
+        // started the drag may no longer be compatible at drop.
+        if (!CanAddAction(descriptor)) return;
 
         RecordUndo("add:" + actionId);
         var settings = descriptor.CreateSettings();
@@ -202,6 +248,35 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         var vm = CreateActionNode(definition, descriptor, settings);
         vm.ConfigurationChanged += OnNodeConfigurationChanged;
         Nodes.Add(vm);
+        // Source actions generate their own inputs. When one is inserted
+        // as the first action, rewire the chain head Input -> Source ->
+        // (previous first target) so the pipeline validates immediately
+        // instead of demanding input files it does not consume.
+        if (descriptor.IsSource && InputNodeOrNull is { } inputNodeForConnect &&
+            ActionNodes.Count(n => !ReferenceEquals(n, vm)) == 0)
+        {
+            var previousTarget = Connections.FirstOrDefault(c => c.FromNodeId == inputNodeForConnect.Id)?.ToNodeId;
+            foreach (var existing in Connections.Where(c =>
+                         c.FromNodeId == inputNodeForConnect.Id || c.ToNodeId == vm.Id).ToList())
+                Connections.Remove(existing);
+            Connections.Add(new PipelineConnectionViewModel
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                FromNodeId = inputNodeForConnect.Id,
+                ToNodeId = vm.Id
+            });
+            if (previousTarget is not null &&
+                Nodes.Any(n => n.Id == previousTarget) &&
+                Connections.All(c => c.ToNodeId != previousTarget))
+            {
+                Connections.Add(new PipelineConnectionViewModel
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    FromNodeId = vm.Id,
+                    ToNodeId = previousTarget
+                });
+            }
+        }
         MarkDirty();
         await ValidateAndSaveAsync();
         RaiseGraphChanged();
@@ -210,8 +285,8 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public Task AddActionAsync(string actionId, double? x = null, double? y = null)
     {
         var previous = ActionNodes.LastOrDefault();
-        var nodeX = x ?? (previous is null ? InputNode.X + 340 : previous.X + LayoutWidth(previous) + LayoutGap);
-        var nodeY = y ?? (previous?.Y ?? InputNode.Y);
+        var nodeX = x ?? (previous is null ? (InputNodeOrNull?.X ?? LayoutStartX) + 340 : previous.X + LayoutWidth(previous) + LayoutGap);
+        var nodeY = y ?? (previous?.Y ?? InputNodeOrNull?.Y ?? LayoutY);
         return InsertActionAtAsync(actionId, nodeX, nodeY);
     }
 
@@ -220,8 +295,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         var list = paths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (list.Count == 0) return false;
         RecordUndo("input:add");
-        if (InputNode.IsFolderMode) InputNode.SetFolder(null, InputNode.Recursive);
-        await InputNode.AddPathsAsync(list);
+        var inputNode = EnsureInputNode();
+        if (inputNode.IsFolderMode) inputNode.SetFolder(null, inputNode.Recursive);
+        await inputNode.AddPathsAsync(list);
         MarkDirty();
         await ValidateAndSaveAsync();
         RaiseGraphChanged();
@@ -230,6 +306,8 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     public async Task<bool> ChooseInputFilesAsync()
     {
+        // A source first step generates its inputs; file picking is moot.
+        if (ActionNodes.FirstOrDefault()?.Descriptor.IsSource == true) return false;
         var categories = ActionNodes.Count == 0
             ? new[] { MediaCategory.Image, MediaCategory.Audio, MediaCategory.Video,
                 MediaCategory.Document, MediaCategory.Ebook, MediaCategory.Archive }
@@ -246,7 +324,7 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public async Task RemoveInputFileAsync(PipelineInputFileViewModel file)
     {
         RecordUndo("input:remove:" + file.Path);
-        InputNode.RemoveFile(file);
+        InputNodeOrNull?.RemoveFile(file);
         MarkDirty();
         await ValidateAndSaveAsync();
     }
@@ -260,9 +338,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     public async Task<bool> ChooseInputFolderAsync()
     {
-        var folder = await _picker.PickFolderAsync(InputNode.FolderPath);
+        var folder = await _picker.PickFolderAsync(InputNodeOrNull?.FolderPath);
         if (string.IsNullOrWhiteSpace(folder)) return false;
-        await SetInputFolderAsync(folder, InputNode.Recursive);
+        await SetInputFolderAsync(folder, InputNodeOrNull?.Recursive ?? true);
         return true;
     }
 
@@ -270,8 +348,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         if (!Directory.Exists(folder)) return;
         RecordUndo("input:folder");
-        InputNode.ClearFiles();
-        InputNode.SetFolder(folder, recursive);
+        var inputNode = EnsureInputNode();
+        inputNode.ClearFiles();
+        inputNode.SetFolder(folder, recursive);
         await LoadFolderFilesAsync(folder, recursive);
         MarkDirty();
         await ValidateAndSaveAsync();
@@ -281,8 +360,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public async Task ClearInputAsync()
     {
         RecordUndo("input:clear");
-        InputNode.SetFolder(null, InputNode.Recursive);
-        InputNode.ClearFiles();
+        if (InputNodeOrNull is not { } inputNode) return;
+        inputNode.SetFolder(null, inputNode.Recursive);
+        inputNode.ClearFiles();
         MarkDirty();
         await ValidateAndSaveAsync();
         RaiseGraphChanged();
@@ -308,13 +388,17 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
             paths.AddRange(result.IncludedFiles.Select(f => f.Path));
         }
 
-        await InputNode.AddPathsAsync(paths.Distinct(StringComparer.OrdinalIgnoreCase));
+        await EnsureInputNode().AddPathsAsync(paths.Distinct(StringComparer.OrdinalIgnoreCase));
     }
 
     public void BeginNodeMove(PipelineNodeViewModel node) => RecordUndo("move:" + node.Id);
 
     public async Task CompleteNodeMoveAsync(PipelineNodeViewModel node)
     {
+        // Drag-release is the commit point for a move: a following drag of
+        // the same node must get its own undo step even within the
+        // coalescing window (BeginNodeMove records at drag start).
+        BreakUndoCoalescing();
         node.X = Snap(node.X);
         node.Y = Snap(node.Y);
         MarkDirty();
@@ -331,7 +415,10 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public async Task RemoveSelectedNodeAsync()
     {
         var node = SelectedNode;
-        if (node is null || node.IsBoundary) return;
+        if (node is null ||
+            (node.IsBoundary &&
+             !(node is PipelineInputNodeViewModel &&
+               ActionNodes.FirstOrDefault()?.Descriptor.IsSource == true))) return;
         var confirm = await _dialogs.ConfirmAsync("Remove operation?",
             Loc.F("Remove {0} from this pipeline? Its configuration will be lost.", node.Title),
             "Remove", "Cancel", destructive: true);
@@ -369,9 +456,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         PipelineMediaType produced;
         if (fromNode.Kind == PipelineNodeKind.Input)
         {
-            produced = InputNode.IsFolderMode
+            produced = (InputNodeOrNull?.IsFolderMode == true)
                 ? PipelineMediaType.Folder
-                : InputNode.Files.FirstOrDefault() is { } file
+                : InputNodeOrNull?.Files.FirstOrDefault() is { } file
                     ? PipelineActionRegistry.ToPipelineType(file.Category)
                     : PipelineMediaType.Unknown;
         }
@@ -392,6 +479,7 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         }
 
         if (toNode is PipelineActionNodeViewModel toAction &&
+            !toAction.Descriptor.IsSource &&
             produced != PipelineMediaType.Unknown &&
             !toAction.Descriptor.InputTypes.Contains(produced))
         {
@@ -472,8 +560,15 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     private List<PipelineActionNodeViewModel> LayoutOrder()
     {
         var ordered = new List<PipelineActionNodeViewModel>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { InputNode.Id };
-        PipelineNodeViewModel current = InputNode;
+        var start = (PipelineNodeViewModel?)InputNodeOrNull ??
+            ActionNodes.FirstOrDefault(a => a.Descriptor.IsSource);
+        if (start is null)
+        {
+            ordered.AddRange(ActionNodes);
+            return ordered;
+        }
+        var visited = new HashSet<string>(StringComparer.Ordinal) { start.Id };
+        PipelineNodeViewModel current = start;
         while (true)
         {
             var nextId = Connections.FirstOrDefault(c => c.FromNodeId == current.Id)?.ToNodeId;
@@ -495,9 +590,12 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         RecordUndo("layout");
         var x = LayoutStartX;
-        InputNode.X = x;
-        InputNode.Y = LayoutY;
-        x += LayoutWidth(InputNode) + LayoutGap;
+        if (InputNodeOrNull is { } inputNode)
+        {
+            inputNode.X = x;
+            inputNode.Y = LayoutY;
+            x += LayoutWidth(inputNode) + LayoutGap;
+        }
         foreach (var action in LayoutOrder())
         {
             action.X = x;
@@ -519,40 +617,71 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         node.IsExpanded = !node.IsExpanded;
         MarkDirty();
         ScheduleSave();
+        // Each toggle is a discrete committed action, not a gesture burst:
+        // a rapid second toggle must not coalesce into the first.
+        BreakUndoCoalescing();
     }
 
     [RelayCommand]
-    private void Undo()
+    private async Task Undo()
     {
-        string? snapshot;
-        lock (_historyGate)
+        // Snapshot the redo state only after pending input loads finish,
+        // otherwise BuildDefinition() here can capture missing inputs and
+        // a later redo would silently drop them. The in-progress guard
+        // stops a rapid undo+redo alternation from interleaving two
+        // snapshot applies at their await points (each command alone is
+        // already non-reentrant via AsyncRelayCommand).
+        if (_snapshotApplyInProgress) return;
+        _snapshotApplyInProgress = true;
+        try
         {
-            if (_undo.Count == 0) return;
-            snapshot = _undo[^1];
-            _undo.RemoveAt(_undo.Count - 1);
-            _redo.Add(SerializeDefinition(BuildDefinition()));
-            _lastUndoKey = null;
-            _lastUndoAt = default;
-        }
+            await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
+            string? snapshot;
+            lock (_historyGate)
+            {
+                if (_undo.Count == 0) return;
+                snapshot = _undo[^1];
+                _undo.RemoveAt(_undo.Count - 1);
+                _redo.Add(SerializeDefinition(BuildDefinition()));
+                _lastUndoKey = null;
+                _lastUndoAt = default;
+                _lastUndoSnapshot = null;
+            }
 
-        ApplySnapshot(snapshot);
+            await ApplySnapshotAsync(snapshot);
+        }
+        finally
+        {
+            _snapshotApplyInProgress = false;
+        }
     }
 
     [RelayCommand]
-    private void Redo()
+    private async Task Redo()
     {
-        string? snapshot;
-        lock (_historyGate)
+        if (_snapshotApplyInProgress) return;
+        _snapshotApplyInProgress = true;
+        try
         {
-            if (_redo.Count == 0) return;
-            snapshot = _redo[^1];
-            _redo.RemoveAt(_redo.Count - 1);
-            _undo.Add(SerializeDefinition(BuildDefinition()));
-            _lastUndoKey = null;
-            _lastUndoAt = default;
-        }
+            await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
+            string? snapshot;
+            lock (_historyGate)
+            {
+                if (_redo.Count == 0) return;
+                snapshot = _redo[^1];
+                _redo.RemoveAt(_redo.Count - 1);
+                _undo.Add(SerializeDefinition(BuildDefinition()));
+                _lastUndoKey = null;
+                _lastUndoAt = default;
+                _lastUndoSnapshot = null;
+            }
 
-        ApplySnapshot(snapshot);
+            await ApplySnapshotAsync(snapshot);
+        }
+        finally
+        {
+            _snapshotApplyInProgress = false;
+        }
     }
 
     [RelayCommand]
@@ -567,34 +696,53 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
             return;
         }
 
-        if (SelectedNode is { IsBoundary: false }) await RemoveSelectedNodeAsync();
+        if (SelectedNode is { IsBoundary: false } ||
+            (SelectedNode is PipelineInputNodeViewModel &&
+             ActionNodes.FirstOrDefault()?.Descriptor.IsSource == true))
+            await RemoveSelectedNodeAsync();
     }
 
     [RelayCommand]
     private async Task RunAsync()
     {
-        if (IsRunning) return;
-        if (_runs.Runs.Any(r => r.PipelineId == _pipelineId && !r.IsTerminal))
-        {
-            _notifications.Notify("Pipeline already running", Name, NotificationSeverity.Info);
-            return;
-        }
-
-        await SaveNowAsync(force: true);
-        var (plan, validation) = await _validator.BuildPlanAsync(BuildDefinition());
-        if (plan is null)
-        {
-            ShowValidation(validation);
-            return;
-        }
-
+        // Synchronous guard BEFORE any await: TryBegin claims this pipeline
+        // in the shared editor/list start gate and IsRunning hides the Run
+        // button immediately. Previously IsRunning was only set after
+        // SaveNowAsync + BuildPlanAsync + StartAsync, so a fast second
+        // click passed the guard checks above and started a duplicate run.
+        if (IsRunning || PipelineRunGuards.IsStarting(_pipelineId)) return;
+        if (!PipelineRunGuards.TryBegin(_pipelineId)) return;
+        var started = false;
         try
         {
-            await _runs.StartAsync(BuildDefinition());
-            HasRun = true;
+            if (_runs.Runs.Any(r => r.PipelineId == _pipelineId && !r.IsTerminal))
+            {
+                _notifications.Notify("Pipeline already running", Name, NotificationSeverity.Info);
+                return;
+            }
+
             IsRunning = true;
             RunProgress = 0;
             RunMessage = Loc.T("Preparing");
+            await SaveNowAsync(force: true);
+            // OP-21: a failed save aborts the run instead of executing
+            // unsaved state. The dialog in SaveNowAsync already reported it.
+            if (_saveStatusKey == "Save failed") return;
+            await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
+            // OP-21: capture the definition ONCE so the validated plan
+            // and the started run describe exactly the same graph, even
+            // if the user edits during BuildPlanAsync.
+            var definition = BuildDefinition();
+            var (plan, validation) = await _validator.BuildPlanAsync(definition);
+            if (plan is null)
+            {
+                ShowValidation(validation);
+                return;
+            }
+
+            await _runs.StartAsync(definition);
+            started = true;
+            HasRun = true;
             _notifications.Notify("Pipeline started", Name, NotificationSeverity.Info);
         }
         catch (PipelineValidationException ex)
@@ -605,13 +753,27 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         {
             await _dialogs.ShowErrorAsync("Pipeline could not start", ex.Message, ex.ToString());
         }
+        finally
+        {
+            PipelineRunGuards.End(_pipelineId);
+            IsRunning = _runs.Runs.Any(r => r.PipelineId == _pipelineId && !r.IsTerminal);
+            if (!started)
+            {
+                // Start never happened (already running, invalid plan, or a
+                // start failure): restore the previous run message instead
+                // of leaving the synchronous "Preparing" behind. HasRun is
+                // left alone - it is set only by a successful start or by an
+                // actual run change in OnRunsChanged.
+                UpdateRunMessage();
+            }
+        }
     }
 
     [RelayCommand]
     private async Task CancelRunAsync()
     {
-        var run = _runs.Runs.FirstOrDefault(r => r.PipelineId == _pipelineId && !r.IsTerminal);
-        if (run is not null) await _runs.CancelAsync(run.Id);
+        var run = PipelineRunGuards.SelectDisplayRun(_runs.Runs, _pipelineId);
+        if (run is not null && !run.IsTerminal) await _runs.CancelAsync(run.Id);
     }
 
     [RelayCommand]
@@ -632,6 +794,10 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         try
         {
             if (!force) await Task.Delay(180, token);
+            // Validate only after input inspection settles, otherwise a
+            // still-loading input node validates as "no files".
+            await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
+            if (token.IsCancellationRequested) return;
             var result = _validator.ValidateStructure(BuildDefinition());
             if (token.IsCancellationRequested) return;
             if (_dispatcher is not null && !_dispatcher.HasThreadAccess)
@@ -666,7 +832,8 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
             {
                 node.Status = invalidIds.Contains(node.Id)
                     ? PipelineNodeStatus.Invalid
-                    : node.Kind == PipelineNodeKind.Input && InputNode.Files.Count == 0 && !InputNode.IsFolderMode
+                    : node.Kind == PipelineNodeKind.Input && (InputNodeOrNull?.Files.Count ?? 0) == 0 && !(InputNodeOrNull?.IsFolderMode == true) &&
+                          ActionNodes.FirstOrDefault()?.Descriptor.IsSource != true
                         ? PipelineNodeStatus.NotConfigured
                         : node.Kind == PipelineNodeKind.Output && string.IsNullOrWhiteSpace(OutputNode.Directory)
                             ? PipelineNodeStatus.NotConfigured
@@ -686,13 +853,45 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         get
         {
+            // OP-22: derive from connection order (the action feeding the
+            // output), not X-coordinate order - a deliberately
+            // right-to-left graph must still report its real output type.
+            var terminal = ConnectionChain().LastOrDefault();
+            if (terminal is not null)
+                return PipelineActionRegistry.OutputTypeFor(terminal.Descriptor, terminal.Settings);
             var actions = ActionNodes;
             if (actions.Count > 0)
                 return PipelineActionRegistry.OutputTypeFor(actions[^1].Descriptor, actions[^1].Settings);
-            return InputNode.Files.FirstOrDefault() is { } file
+            return InputNodeOrNull?.Files.FirstOrDefault() is { } file
                 ? PipelineActionRegistry.ToPipelineType(file.Category)
                 : PipelineMediaType.Unknown;
         }
+    }
+
+    /// <summary>
+    /// Actions on the Input-to-Output connection walk, in connection
+    /// order. Stops at the Output node, a dead end, or a visited node.
+    /// </summary>
+    private List<PipelineActionNodeViewModel> ConnectionChain()
+    {
+        var chain = new List<PipelineActionNodeViewModel>();
+        var start = (PipelineNodeViewModel?)InputNodeOrNull ??
+            ActionNodes.FirstOrDefault(a => a.Descriptor.IsSource);
+        if (start is null) return chain;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { start.Id };
+        PipelineNodeViewModel current = start;
+        while (true)
+        {
+            var nextId = Connections.FirstOrDefault(c => c.FromNodeId == current.Id)?.ToNodeId;
+            if (nextId is null) break;
+            var next = Nodes.FirstOrDefault(n => n.Id == nextId);
+            if (next is null || !visited.Add(next.Id)) break;
+            if (next.Kind == PipelineNodeKind.Output) break;
+            if (next is PipelineActionNodeViewModel action) chain.Add(action);
+            current = next;
+        }
+
+        return chain;
     }
 
     private void UpdateValidationSummary()
@@ -750,8 +949,10 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     public bool CanAddAction(PipelineActionDescriptor descriptor)
     {
-        if (ActionNodes.LastOrDefault()?.IsTerminal == true) return false;
-        if (ActionNodes.Count == 0 && InputNode.IsFolderMode &&
+        // A source action can only start a pipeline.
+        if (descriptor.IsSource) return ActionNodes.Count == 0;
+        if ((ConnectionChain().LastOrDefault() ?? ActionNodes.LastOrDefault())?.IsTerminal == true) return false;
+        if (ActionNodes.Count == 0 && (InputNodeOrNull?.IsFolderMode == true) &&
             descriptor.InputTypes.Contains(PipelineMediaType.Folder))
             return true;
         var type = InputTypeAtEnd;
@@ -760,17 +961,18 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     private PipelineMediaType GetTypeAtInsertion(int actionIndex)
     {
-        var actions = ActionNodes;
+        // OP-22: positions are connection-order positions, not X-sorted
+        // ActionNodes positions. Falling back to the X-ordered list only
+        // when nothing is connected yet keeps palette hints meaningful
+        // for a freshly dropped, unconnected node.
+        var chain = ConnectionChain();
+        var actions = chain.Count > 0 ? chain : ActionNodes;
         var index = Math.Clamp(actionIndex, 0, actions.Count);
-        if (actions.Count == 0)
-            return InputNode.Files.FirstOrDefault() is { } file
+        if (actions.Count == 0 || index == 0)
+            return InputNodeOrNull?.Files.FirstOrDefault() is { } file
                 ? PipelineActionRegistry.ToPipelineType(file.Category)
                 : PipelineMediaType.Unknown;
-        if (index == 0)
-            return InputNode.Files.FirstOrDefault() is { } input
-                ? PipelineActionRegistry.ToPipelineType(input.Category)
-                : PipelineMediaType.Unknown;
-        var previous = actions[index - 1];
+        var previous = actions[Math.Min(index, actions.Count) - 1];
         return PipelineActionRegistry.OutputTypeFor(previous.Descriptor, previous.Settings);
     }
 
@@ -811,7 +1013,8 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
                 Nodes.Add(node);
             }
 
-            if (Nodes.All(n => n.Kind != PipelineNodeKind.Input))
+            if (Nodes.All(n => n.Kind != PipelineNodeKind.Input) &&
+                !Nodes.OfType<PipelineActionNodeViewModel>().Any(n => n.Descriptor.IsSource))
             {
                 var input = new PipelineInputNodeViewModel(new PipelineNodeDefinition
                 {
@@ -928,8 +1131,9 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
 
     private void ScheduleSave()
     {
+        // OP-11: cancel only - never dispose a CTS whose token an
+        // in-flight save may still hold. Disposal happens in Dispose().
         _saveCts?.Cancel();
-        _saveCts?.Dispose();
         _saveCts = new CancellationTokenSource();
         _ = SaveDebouncedAsync(_saveCts.Token);
     }
@@ -954,6 +1158,10 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         try
         {
             if (!IsDirty && !force) return;
+            // Never snapshot a definition while input inspection is in
+            // flight: BuildDefinition() reads Files, which the tracked
+            // loads are still populating.
+            await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
             var revision = _revision;
             _saveStatusKey = "Saving…";
             UpdateSaveStatus();
@@ -988,7 +1196,23 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     public async Task FlushAsync()
     {
         _saveCts?.Cancel();
-        if (IsDirty) await SaveNowAsync(force: true);
+        // Close/navigation flush: wait for tracked input loads before the
+        // save below builds its definition (SaveNowAsync also awaits, this
+        // keeps the flush contract explicit even if nothing is dirty).
+        await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
+        // OP-01: edits landing DURING a save make SaveNowAsync reschedule a
+        // debounced save and return with IsDirty still set; treating that
+        // return as flushed (previous behaviour) lost those edits when the
+        // close paths immediately disposed this editor. Loop until a save
+        // completes against a stable revision. A failed save leaves
+        // _revision unchanged and breaks here (the error dialog already
+        // reported it), so this can never spin on persistent IO failure.
+        while (IsDirty && !_disposed)
+        {
+            var before = _revision;
+            await SaveNowAsync(force: true);
+            if (_revision == before) break;
+        }
     }
 
     public PipelineDefinition BuildDefinition() => new()
@@ -1014,21 +1238,55 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
         lock (_historyGate)
         {
             var now = DateTimeOffset.Now;
-            if (string.Equals(key, _lastUndoKey, StringComparison.Ordinal) &&
-                now - _lastUndoAt < TimeSpan.FromSeconds(1))
+            var snapshot = SerializeDefinition(BuildDefinition());
+
+            // Coalesce only CONSECUTIVE same-key bursts (a slider drag, a
+            // typing burst): _lastUndoKey is replaced by any different-key
+            // RecordUndo call, so an intervening different action breaks
+            // the burst. CompleteNodeMoveAsync (drag release/cancel, both
+            // routed there by PipelineNodeControl) and ToggleNodeExpansion
+            // break the burst via BreakUndoCoalescing() - those are commit
+            // points, so two quick drags/toggles are separate undo steps
+            // regardless of timing. The window is a sliding 300 ms (was
+            // 1 s): continuous gestures tick far faster than that, discrete
+            // repeat actions usually do not. An identical payload (state
+            // unchanged since the last pushed snapshot) always coalesces -
+            // it would be a no-op undo step.
+            // Residual: discrete settings controls (toggle/combo) have no
+            // gesture-end signal reaching this VM from
+            // PipelineSettingsEditor (not in this change's file scope), so
+            // two discrete edits to the same field within 300 ms with no
+            // intervening action still merge into one step.
+            var identicalPayload =
+                string.Equals(snapshot, _lastUndoSnapshot, StringComparison.Ordinal);
+            if (identicalPayload ||
+                (string.Equals(key, _lastUndoKey, StringComparison.Ordinal) &&
+                 now - _lastUndoAt < UndoCoalesceWindow))
             {
+                _lastUndoKey = key;
                 _lastUndoAt = now;
                 return;
             }
 
-            _undo.Add(SerializeDefinition(BuildDefinition()));
+            _undo.Add(snapshot);
             while (_undo.Count > 120) _undo.RemoveAt(0);
             _redo.Clear();
             _lastUndoKey = key;
             _lastUndoAt = now;
+            _lastUndoSnapshot = snapshot;
         }
 
         UpdateCanUndoRedo();
+    }
+
+    private void BreakUndoCoalescing()
+    {
+        lock (_historyGate)
+        {
+            _lastUndoKey = null;
+            _lastUndoAt = default;
+            _lastUndoSnapshot = null;
+        }
     }
 
     public void RecordSettingChange(PipelineActionNodeViewModel node, string property) =>
@@ -1037,51 +1295,143 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     private string SerializeDefinition(PipelineDefinition definition) =>
         JsonSerializer.Serialize(definition, SnapshotJson);
 
-    private void ApplySnapshot(string json)
+    private async Task ApplySnapshotAsync(string json)
     {
         var definition = JsonSerializer.Deserialize<PipelineDefinition>(json, SnapshotJson);
         if (definition is null) return;
+        var selectedNodeId = SelectedNode?.Id;
+        var selectedFromId = SelectedConnection?.FromNodeId;
+        var selectedToId = SelectedConnection?.ToNodeId;
         _suppressNodeEvents = true;
         try
         {
-            foreach (var node in Nodes) node.ConfigurationChanged -= OnNodeConfigurationChanged;
-            Nodes.Clear();
-            Connections.Clear();
-            foreach (var nodeDefinition in definition.Nodes)
+            // Update surviving node VMs in place by Id instead of
+            // recreating every instance. The canvas keeps one
+            // PipelineNodeControl per node Id and does not re-Bind kept
+            // controls to a replacement VM, so recreating instances (the
+            // old behavior) left controls and their expanded settings
+            // editors wired to orphaned VMs whose ConfigurationChanged was
+            // detached here - edits made after an undo were silently lost
+            // and canvas PropertyChanged subscriptions pointed at dead
+            // instances. Preserving instances keeps all of that wiring
+            // (and the open expanded editor, rebuilt below) alive.
+            var snapshotIds = definition.Nodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var existing in Nodes.Where(n => !snapshotIds.Contains(n.Id)).ToList())
             {
+                existing.ConfigurationChanged -= OnNodeConfigurationChanged;
+                Nodes.Remove(existing);
+            }
+
+            for (var i = 0; i < definition.Nodes.Count; i++)
+            {
+                var nodeDefinition = definition.Nodes[i];
+                var existing = Nodes.FirstOrDefault(n => n.Id == nodeDefinition.Id);
+                if (existing is not null && CanApplyInPlace(existing, nodeDefinition))
+                {
+                    var wasExpanded = existing.IsExpanded;
+                    existing.ApplyDefinition(nodeDefinition);
+                    if (wasExpanded && existing.IsExpanded)
+                    {
+                        // Expanded settings widgets were built from the
+                        // pre-undo settings and do not re-read mutated VM
+                        // state. Cycling IsExpanded forces the node control
+                        // to rebuild its expanded content from the restored
+                        // values (at the cost of a collapse/expand
+                        // animation). Focus/caret in a rebuilt field is
+                        // still lost - there is no rebuild-with-focus hook
+                        // reachable from the view model layer.
+                        existing.IsExpanded = false;
+                        existing.IsExpanded = true;
+                    }
+
+                    continue;
+                }
+
+                if (existing is not null)
+                {
+                    existing.ConfigurationChanged -= OnNodeConfigurationChanged;
+                    Nodes.Remove(existing);
+                }
+
                 var node = CreateNodeViewModel(nodeDefinition);
                 if (node is null) continue;
                 node.ConfigurationChanged += OnNodeConfigurationChanged;
-                Nodes.Add(node);
+                Nodes.Insert(Math.Min(i, Nodes.Count), node);
             }
 
-            foreach (var connection in definition.Connections)
+            var wantedConnections = definition.Connections
+                .Select(c => (c.FromNodeId, c.ToNodeId))
+                .ToHashSet();
+            foreach (var connection in Connections
+                         .Where(c => !wantedConnections.Contains((c.FromNodeId, c.ToNodeId)))
+                         .ToList())
+                Connections.Remove(connection);
+            foreach (var connectionDefinition in definition.Connections)
             {
+                if (Connections.Any(c => c.FromNodeId == connectionDefinition.FromNodeId &&
+                                         c.ToNodeId == connectionDefinition.ToNodeId))
+                    continue;
                 Connections.Add(new PipelineConnectionViewModel
                 {
-                    Id = connection.Id,
-                    FromNodeId = connection.FromNodeId,
-                    ToNodeId = connection.ToNodeId
+                    Id = connectionDefinition.Id,
+                    FromNodeId = connectionDefinition.FromNodeId,
+                    ToNodeId = connectionDefinition.ToNodeId
                 });
             }
 
             Name = definition.Name;
-            SelectedNode = null;
-            SelectedConnection = null;
             _lastUndoKey = null;
             _lastUndoAt = default;
+            _lastUndoSnapshot = null;
         }
         finally
         {
             _suppressNodeEvents = false;
         }
 
+        // Restore selection onto surviving instances. SelectNode/
+        // SelectConnection clear IsSelected on the previously selected
+        // instance, which matters now that surviving instances (and their
+        // IsSelected flags) are reused. Node and connection selection are
+        // mutually exclusive in this VM, so at most one is restored.
+        var selectedConnection = selectedFromId is null || selectedToId is null
+            ? null
+            : Connections.FirstOrDefault(c => c.FromNodeId == selectedFromId && c.ToNodeId == selectedToId);
+        if (selectedConnection is not null)
+        {
+            SelectConnection(selectedConnection);
+        }
+        else
+        {
+            var selectedNode = selectedNodeId is null
+                ? null
+                : Nodes.FirstOrDefault(n => n.Id == selectedNodeId);
+            SelectNode(selectedNode);
+        }
+
+        // New/replaced input nodes (and in-place input path changes) load
+        // asynchronously; validation and the save below build definitions
+        // from Files, so wait for the tracked loads first.
+        await (InputNodeOrNull?.WhenLoadedAsync() ?? Task.CompletedTask);
         _showingRunStatus = false;
         MarkDirty();
         _ = RefreshValidationAsync(force: true);
         ScheduleSave();
         RaiseGraphChanged();
     }
+
+    private static bool CanApplyInPlace(PipelineNodeViewModel existing, PipelineNodeDefinition definition) =>
+        definition.Kind switch
+        {
+            PipelineNodeKind.Input => existing is PipelineInputNodeViewModel,
+            PipelineNodeKind.Output => existing is PipelineOutputNodeViewModel,
+            // Action VMs (including the unavailable stand-in) carry the
+            // descriptor action id; the definition must describe the same
+            // operation for the existing instance to be reusable.
+            PipelineNodeKind.Action => existing.Kind == PipelineNodeKind.Action &&
+                                       existing.ActionId == definition.ActionId,
+            _ => false
+        };
 
     private void UpdateCanUndoRedo()
     {
@@ -1137,12 +1487,19 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
             return;
         }
 
-        var run = _runs.Runs.FirstOrDefault(r => r.PipelineId == _pipelineId);
+        var run = PipelineRunGuards.SelectDisplayRun(_runs.Runs, _pipelineId);
         if (run is null)
         {
-            IsRunning = false;
+            if (!PipelineRunGuards.IsStarting(_pipelineId)) IsRunning = false;
             return;
         }
+
+        // While a start is in flight (RunAsync claimed the pipeline but the
+        // service has not added the new run yet), a stale terminal run from
+        // a previous execution must not clear the synchronous IsRunning
+        // guard or overwrite the Preparing message. Once the new active
+        // run appears, SelectDisplayRun prefers it and this falls through.
+        if (run.IsTerminal && PipelineRunGuards.IsStarting(_pipelineId)) return;
 
         _lastRun = run;
         HasRun = true;
@@ -1199,6 +1556,7 @@ public sealed partial class PipelineEditorViewModel : ObservableObject, IDisposa
     {
         if (_disposed) return;
         _disposed = true;
+        lock (LiveEditorsGate) LiveEditors.Remove(this);
         _runs.RunsChanged -= OnRunsChanged;
         _saveCts?.Cancel();
         _saveCts?.Dispose();

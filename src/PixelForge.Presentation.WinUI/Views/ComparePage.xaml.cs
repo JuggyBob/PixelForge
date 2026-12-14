@@ -19,6 +19,7 @@ public sealed partial class ComparePage : Page, ILocalizationAwarePage
     private ComparisonRequest? _current;
     private MediaInfo? _input;
     private MediaInfo? _output;
+    private int _loadGeneration;
 
     public ComparePage()
     {
@@ -62,9 +63,19 @@ public sealed partial class ComparePage : Page, ILocalizationAwarePage
         ScaleText.Text = Loc.F("{0} · original aligned to output", scale);
     }
 
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        // OP-16: invalidate any in-flight inspect so its completion
+        // cannot write into this departed page or raise a dialog over
+        // the page now showing.
+        _loadGeneration++;
+        base.OnNavigatedFrom(e);
+    }
+
     protected override async void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        var generation = ++_loadGeneration;
         if (e.Parameter is not ComparisonRequest request)
         {
             TitleText.Text = Loc.T("Before / after");
@@ -77,7 +88,9 @@ public sealed partial class ComparePage : Page, ILocalizationAwarePage
         try
         {
             var input = await _inspector.InspectAsync(request.InputPath, MediaCategory.Image);
+            if (generation != _loadGeneration) return;
             var output = await _inspector.InspectAsync(request.OutputPath, MediaCategory.Image);
+            if (generation != _loadGeneration) return;
             if (!input.IsReadable || !output.IsReadable || input.Width is not > 0 || input.Height is not > 0 ||
                 output.Width is not > 0 || output.Height is not > 0)
             {
@@ -95,6 +108,7 @@ public sealed partial class ComparePage : Page, ILocalizationAwarePage
         }
         catch (Exception ex)
         {
+            if (generation != _loadGeneration) return;
             await App.Services.GetRequiredService<IDialogService>().ShowErrorAsync("Comparison failed",
                 "The images could not be loaded for comparison.", ex.ToString());
         }

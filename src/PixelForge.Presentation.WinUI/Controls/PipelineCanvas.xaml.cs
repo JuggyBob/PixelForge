@@ -301,9 +301,25 @@ public sealed partial class PipelineCanvas : UserControl
         {
             if (_nodeControls.TryGetValue(node.Id, out var existing))
             {
-                existing.CanvasScale = _zoom;
-                ApplyDisplayPosition(existing, node);
-                continue;
+                if (ReferenceEquals(existing.Node, node))
+                {
+                    existing.CanvasScale = _zoom;
+                    ApplyDisplayPosition(existing, node);
+                    continue;
+                }
+
+                // OP-06: same Id, different VM instance (the editor replaced
+                // the node in place). The old control is bound to an orphaned
+                // VM whose events were detached — drop it and let the
+                // creation path below bind a fresh control to the live VM.
+                existing.Node!.PropertyChanged -= OnNodePropertyChanged;
+                existing.SizeChanged -= OnNodeSizeChanged;
+                existing.LayoutChanged -= OnNodeLayoutChanged;
+                existing.PortDragStarted -= OnPortDragStarted;
+                existing.PortDragMoved -= OnPortDragMoved;
+                existing.PortDragCompleted -= OnPortDragCompleted;
+                NodeLayer.Children.Remove(existing);
+                _nodeControls.Remove(node.Id);
             }
 
             if (!wanted.Remove(node.Id)) continue;

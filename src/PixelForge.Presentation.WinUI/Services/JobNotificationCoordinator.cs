@@ -47,43 +47,74 @@ public sealed class JobNotificationCoordinator
                 return;
             }
 
-            var previous = _lastStates.GetOrAdd(job.Id, JobState.Pending);
-            _lastStates[job.Id] = job.State;
+            // PRE-33: atomic claim - exactly one racing terminal event wins
+            // the transition to the new state and is allowed to notify.
+            if (!TryClaimState(job.Id, job.State, out var previous)) return;
             if (!job.IsTerminal || previous == job.State) return;
+            // PRE-05: capture primitives now; localization (F/P/batch
+            // summary) runs inside the notification factories, once per
+            // Title/Message access, never pre-baked into the source string.
+            var jobTitle = job.Title;
+            var completedItems = job.CompletedItems;
+            var failedItems = job.FailedItems;
+            var batchSummary = job.BatchSummary;
+            var jobError = job.Error;
 
             switch (job.State)
             {
-                case JobState.Completed when job.FailedItems > 0:
-                    _notifications.Notify("Batch finished with errors",
-                        LocalizationService.F("{0} · {1}", job.Title,
-                            LocalizationService.LocalizeBatchSummary(job.BatchSummary) is { Length: > 0 } summary
+                case JobState.Completed when failedItems > 0:
+                    _notifications.Notify("Batch finished with errors", "",
+                        NotificationSeverity.Warning,
+                        messageFactory: () => LocalizationService.F("{0} · {1}", jobTitle,
+                            LocalizationService.LocalizeBatchSummary(batchSummary) is { Length: > 0 } summary
                                 ? summary
-                                : LocalizationService.P("Count.Failed", job.FailedItems)),
-                        NotificationSeverity.Warning);
+                                : LocalizationService.P("Count.Failed", failedItems)));
                     break;
                 case JobState.Completed:
-                    _notifications.Notify("Processing complete",
-                        LocalizationService.F("{0} · {1}", job.Title, LocalizationService.F("{0} verified.", LocalizationService.P("Count.Item", job.CompletedItems))),
-                        NotificationSeverity.Success);
+                    _notifications.Notify("Processing complete", "",
+                        NotificationSeverity.Success,
+                        messageFactory: () => LocalizationService.F("{0} · {1}", jobTitle,
+                            LocalizationService.F("{0} verified.", LocalizationService.P("Count.Item", completedItems))));
                     break;
                 case JobState.Failed:
-                    _notifications.Notify("Processing failed",
-                        LocalizationService.F("{0} · {1}", job.Title, job.Error ?? LocalizationService.T("Open the queue for details.")), NotificationSeverity.Error,
-                        autoDismiss: false);
+                    _notifications.Notify("Processing failed", "", NotificationSeverity.Error,
+                        autoDismiss: false,
+                        messageFactory: () => LocalizationService.F("{0} · {1}", jobTitle,
+                            jobError ?? LocalizationService.T("Open the queue for details.")));
                     break;
                 case JobState.Cancelled:
-                    _notifications.Notify("Job cancelled", job.Title, NotificationSeverity.Warning);
+                    _notifications.Notify("Job cancelled", jobTitle, NotificationSeverity.Warning);
                     break;
                 case JobState.Interrupted:
-                    _notifications.Notify("Job interrupted",
-                        LocalizationService.F("{0} — retry it from the queue.", job.Title),
-                        NotificationSeverity.Warning);
+                    _notifications.Notify("Job interrupted", "",
+                        NotificationSeverity.Warning,
+                        messageFactory: () => LocalizationService.F("{0} — retry it from the queue.", jobTitle));
                     break;
             }
         }
         catch (Exception ex)
         {
             _logger.LogWarning("Job notification failed: {Message}", ex.Message);
+        }
+    }
+
+    // Returns true when this caller atomically moved the stored state to
+    // <paramref name="next"/>; only that caller may notify for the change.
+    private bool TryClaimState(Guid id, JobState next, out JobState previous)
+    {
+        while (true)
+        {
+            if (!_lastStates.TryGetValue(id, out previous))
+            {
+                if (_lastStates.TryAdd(id, JobState.Pending))
+                    previous = JobState.Pending;
+                else
+                    continue;
+            }
+
+            if (previous == next) return false;
+            if (_lastStates.TryUpdate(id, next, previous)) return true;
+            // Lost the race: re-read and retry against the winner's state.
         }
     }
 }

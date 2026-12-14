@@ -222,6 +222,8 @@ public partial class MediaFileViewModel : ObservableObject
     [RelayCommand]
     private void OpenFile()
     {
+        // X-01: defense in depth at the shell-open sink.
+        if (!Services.SafeFileOpen.IsSafeToOpenFile(Info.FilePath)) return;
         try
         {
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo

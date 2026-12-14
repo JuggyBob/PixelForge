@@ -24,6 +24,9 @@ public readonly record struct SemanticVersion(
             build = text[(plus + 1)..];
             text = text[..plus];
             if (string.IsNullOrWhiteSpace(build)) return false;
+            // APP-JOB-21: build identifiers must be non-empty (leading zeros
+            // are permitted in build metadata, unlike numeric core/pre parts).
+            if (build.Split('.').Any(string.IsNullOrEmpty)) return false;
         }
 
         string? pre = null;
@@ -33,6 +36,13 @@ public readonly record struct SemanticVersion(
             pre = text[(dash + 1)..];
             text = text[..dash];
             if (string.IsNullOrWhiteSpace(pre)) return false;
+            // APP-JOB-21: empty prerelease identifiers ("alpha..1", trailing
+            // dot) and numeric identifiers with leading zeros are invalid.
+            foreach (var identifier in pre.Split('.'))
+            {
+                if (identifier.Length == 0) return false;
+                if (IsNumericIdentifier(identifier) && HasLeadingZero(identifier)) return false;
+            }
         }
 
         var parts = text.Split('.');
@@ -46,8 +56,29 @@ public readonly record struct SemanticVersion(
         return true;
     }
 
-    private static bool TryNumber(string value, out int number) =>
-        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number) && number >= 0;
+    // APP-JOB-21: no leading zeros ("01") in numeric core components; "0" is fine.
+    private static bool TryNumber(string value, out int number)
+    {
+        number = 0;
+        if (value.Length == 0 || HasLeadingZero(value)) return false;
+        return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number) && number >= 0;
+    }
+
+    private static bool IsNumericIdentifier(string value) =>
+        value.Length > 0 && value.All(ch => ch is >= '0' and <= '9');
+
+    private static bool HasLeadingZero(string value) => value.Length > 1 && value[0] == '0';
+
+    // APP-JOB-21: compare numeric prerelease identifiers of arbitrary length
+    // by stripped length, then ordinally - correct beyond int range where
+    // int.TryParse overflowed into a misleading ordinal compare.
+    private static int CompareNumericIdentifiers(string left, string right)
+    {
+        var l = left.TrimStart('0');
+        var r = right.TrimStart('0');
+        if (l.Length != r.Length) return l.Length.CompareTo(r.Length);
+        return string.Compare(l, r, StringComparison.Ordinal);
+    }
 
     public SemanticVersion WithoutPreRelease() => this with { PreRelease = null, BuildMetadata = null };
 
@@ -68,11 +99,11 @@ public readonly record struct SemanticVersion(
         var right = other.PreRelease.Split('.');
         for (var i = 0; i < Math.Min(left.Length, right.Length); i++)
         {
-            var leftNumeric = int.TryParse(left[i], NumberStyles.None, CultureInfo.InvariantCulture, out var ln);
-            var rightNumeric = int.TryParse(right[i], NumberStyles.None, CultureInfo.InvariantCulture, out var rn);
+            var leftNumeric = IsNumericIdentifier(left[i]);
+            var rightNumeric = IsNumericIdentifier(right[i]);
             if (leftNumeric && rightNumeric)
             {
-                result = ln.CompareTo(rn);
+                result = CompareNumericIdentifiers(left[i], right[i]);
                 if (result != 0) return result;
             }
             else if (leftNumeric)

@@ -256,7 +256,7 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Image format" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding ImageFormats}" SelectedItem="{Binding SelectedImageFormat, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="6">
                                     <Grid>
@@ -268,32 +268,32 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Audio format" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding AudioFormats}" SelectedItem="{Binding SelectedAudioFormat, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Audio bitrate" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding AudioBitrateOptions}" SelectedItem="{Binding SelectedAudioBitrate, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Video container" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding VideoFormats}" SelectedItem="{Binding SelectedVideoFormat, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Video codec" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding VideoCodecs}" SelectedItem="{Binding SelectedVideoCodec, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Video quality preset" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding VideoPresets}" SelectedItem="{Binding SelectedVideoPreset, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Default collision policy" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding CollisionOptions}" SelectedItem="{Binding SelectedCollision, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <ToggleSwitch loc:Loc.Header="Preserve metadata by default" IsOn="{Binding ConverterPreserveMetadata, Mode=TwoWay}" />
                             </StackPanel>
@@ -359,12 +359,12 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Preferred method" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding UpscaleMethods}" SelectedItem="{Binding SelectedUpscaleMethod, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Traditional algorithm" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Algorithms}" SelectedItem="{Binding SelectedUpscaleAlgorithm, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="AI model" Style="{StaticResource CaptionTextStyle}" />
@@ -383,7 +383,7 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Execution provider" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding ProviderKinds}" SelectedItem="{Binding SelectedProviderKind, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
@@ -393,12 +393,12 @@
                                     <StackPanel Spacing="4">
                                         <TextBlock loc:Loc.Text="Preferred scale" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding ScaleOptions}" SelectedItem="{Binding SelectedUpscaleScale, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Spacing="4">
                                         <TextBlock loc:Loc.Text="Output format" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding UpscaleFormats}" SelectedItem="{Binding SelectedUpscaleFormat, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                 </Grid>
                                 <Grid ColumnSpacing="8">
@@ -465,7 +465,7 @@
                                     <TextBlock loc:Loc.Text="Default interpolation model" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding VideoInterpolationModels}"
                                               SelectedItem="{Binding SelectedVideoInterpolationModel, Mode=TwoWay}"
-                                              DisplayMemberPath="Name" />
+                                              DisplayMemberPath="Name" HorizontalAlignment="Stretch" />
                                     <TextBlock Text="{Binding VideoInterpolationStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" />
                                 </StackPanel>
                                 <Grid ColumnSpacing="8">
@@ -476,12 +476,12 @@
                                     <StackPanel Spacing="4">
                                         <TextBlock loc:Loc.Text="Default frame-rate multiplier" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding VideoFrameRates}" SelectedItem="{Binding SelectedVideoFrameRate, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Spacing="4">
                                         <TextBlock loc:Loc.Text="Execution provider" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding ProviderKinds}" SelectedItem="{Binding SelectedVideoProviderKind, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                 </Grid>
                                 <NumberBox loc:Loc.Header="Video bitrate (kbps)" Minimum="100" Maximum="200000" SmallChange="500"
@@ -505,12 +505,70 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="If an output file already exists" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding CollisionOptions}" SelectedItem="{Binding SelectedVideoCollision, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <TextBlock loc:Loc.Text="Output is MP4/H.264. Audio is copied when MP4-compatible, otherwise encoded as AAC."
                                            Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 <Button loc:Loc.Content="Reset video defaults" Style="{StaticResource SecondaryButtonStyle}"
                                         Command="{Binding ResetVideoDefaultsCommand}" HorizontalAlignment="Left" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- AI Images -->
+                    <StackPanel Spacing="14" Visibility="{Binding IsAiImages, Converter={StaticResource BoolToVisibility}}">
+                        <Border Style="{StaticResource SectionCardStyle}">
+                            <StackPanel Spacing="12">
+                                <StackPanel Spacing="2">
+                                    <TextBlock loc:Loc.Text="AI Images" Style="{StaticResource SectionTitleTextStyle}" />
+                                    <TextBlock loc:Loc.Text="Stable-diffusion.cpp runtime, model folder and generated-image defaults."
+                                               Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel Spacing="4">
+                                    <TextBlock loc:Loc.Text="Runtime backend" Style="{StaticResource CaptionTextStyle}" />
+                                    <ComboBox ItemsSource="{Binding SdRuntimeBackendOptions}" SelectedItem="{Binding SelectedSdRuntimeBackend, Mode=TwoWay}"
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch"
+                                              AutomationProperties.AutomationId="SdBackendPicker"
+                                              loc:Loc.AutomationName="AI Images runtime backend" />
+                                </StackPanel>
+                                <Border Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="8" Padding="12,10">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock Text="{Binding SdRuntimeStatusText, Converter={StaticResource Localize}}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding SdRuntimeVersionText, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                        <ProgressBar Minimum="0" Maximum="100" IsIndeterminate="True" Height="4"
+                                                     Visibility="{Binding SdRuntimeDownloadIsBusy, Converter={StaticResource BoolToVisibility}}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button loc:Loc.Content="Download / update runtime" Style="{StaticResource PrimaryButtonStyle}"
+                                                    Command="{Binding DownloadSdRuntimeCommand}"
+                                                    AutomationProperties.AutomationId="SdRuntimeDownload" />
+                                            <Button loc:Loc.Content="Remove runtime" Style="{StaticResource DangerButtonStyle}"
+                                                    Command="{Binding RemoveSdRuntimeCommand}"
+                                                    AutomationProperties.AutomationId="SdRuntimeRemove" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox loc:Loc.Header="AI model folder" Text="{Binding SdModelDirectory, Mode=TwoWay}"
+                                             AutomationProperties.AutomationId="SdModelFolder" />
+                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding ChooseSdModelFolderCommand}" VerticalAlignment="Bottom" />
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox loc:Loc.Header="Default AI Images output folder" Text="{Binding SdDefaultOutputDirectory, Mode=TwoWay}"
+                                             AutomationProperties.AutomationId="SdDefaultOutputFolder" />
+                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding ChooseSdDefaultOutputCommand}" VerticalAlignment="Bottom" />
+                                </Grid>
+                                <ToggleSwitch loc:Loc.Header="Hide generated files" IsOn="{Binding HideGeneratedFiles, Mode=TwoWay}" />
+                                <ToggleSwitch loc:Loc.Header="Check for AI Images runtime updates" IsOn="{Binding CheckRuntimeUpdates, Mode=TwoWay}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -543,7 +601,7 @@
                                 <ToggleSwitch loc:Loc.Header="Keep temporary output on failure" IsOn="{Binding KeepTempOnFailure, Mode=TwoWay}" />
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Log level" Style="{StaticResource CaptionTextStyle}" />
-                                    <ComboBox ItemsSource="{Binding LogLevels}" SelectedItem="{Binding LogLevel, Mode=TwoWay}" />
+                                    <ComboBox ItemsSource="{Binding LogLevels}" SelectedItem="{Binding LogLevel, Mode=TwoWay}" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                             </StackPanel>
                         </Border>
@@ -599,12 +657,6 @@
                                 </Grid>
                                 <ProgressRing IsActive="{Binding IsDiagnosticsLoading}" Width="18" Height="18" HorizontalAlignment="Left"
                                               Visibility="{Binding IsDiagnosticsLoading, Converter={StaticResource BoolToVisibility}}" />
-                                <TextBlock loc:Loc.Text="System" FontWeight="SemiBold" />
-                                <TextBlock Text="{Binding SystemSummary, Converter={StaticResource Localize}}" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" />
-                                <TextBlock loc:Loc.Text="Engines" FontWeight="SemiBold" Margin="0,6,0,0" />
-                                <TextBlock Text="{Binding EngineSummary, Converter={StaticResource Localize}}" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" />
-                                <TextBlock loc:Loc.Text="Detected capabilities" FontWeight="SemiBold" Margin="0,6,0,0" />
-                                <TextBlock Text="{Binding CodecSummary, Converter={StaticResource Localize}}" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding DiagnosticsReport, Converter={StaticResource Localize}}" Style="{StaticResource MonoTextStyle}" TextWrapping="Wrap"
                                            MaxHeight="240" IsTextSelectionEnabled="True" />
                             </StackPanel>

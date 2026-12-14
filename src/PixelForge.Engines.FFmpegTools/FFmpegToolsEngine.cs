@@ -25,12 +25,21 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     private readonly FFmpegCapabilityService _capabilities;
     private readonly string? _rnnModelPath;
 
+    // FF-26: merge input ceilings. Each input adds an -i argument and a
+    // filter_complex segment; beyond these counts the Windows command
+    // line (~32k chars) and filter graph become unsafe.
+    private const int MaxAudioMergeInputs = 100;
+
     public FFmpegToolsEngine(IProcessRunner runner, IAppPaths paths, ILogger<FFmpegToolsEngine> logger)
     {
         _runner = runner;
         _paths = paths;
         _logger = logger;
-        _locator = FFmpegLocator.Discover();
+        // FF-24: shared process-wide locator.
+        _locator = FFmpegLocator.Shared;
+        if (_locator.IsEnvironmentOverride)
+            _logger.LogWarning("FFmpeg is loaded from the PIXELFORGE_FFMPEG_DIR environment override ({Path}); " +
+                               "this location is operator-supplied and unverified beyond the optional hash manifest.", _locator.FfmpegPath);
         _probe = new FFprobeService(runner, _locator);
         _capabilities = new FFmpegCapabilityService(runner, _locator, paths,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<FFmpegCapabilityService>.Instance);
@@ -39,7 +48,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
 
     public string Id => EngineIds.FFmpegTools;
     public string DisplayName => "Audio & video tools";
-    public MediaCategory[] Categories => [MediaCategory.Audio, MediaCategory.Video];
+    public IReadOnlyList<MediaCategory> Categories => [MediaCategory.Audio, MediaCategory.Video];
 
     public async Task<EngineCapability> ProbeAsync(CancellationToken cancellationToken = default)
     {
@@ -87,6 +96,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     public async Task<VerificationResult> VerifyOutputAsync(ProcessingRequest request, string outputPath,
         CancellationToken cancellationToken = default)
     {
+        NormalizeSettings(request.Settings);
+        NormalizeVideoSettings(request.Settings);
         return request.Operation switch
         {
             OperationKind.AudioProcess when request.Settings is AudioToolSettings audio =>
@@ -103,28 +114,59 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         CancellationToken cancellationToken = default)
     {
         if (!_locator.IsAvailable) return null;
-        var result = await _runner.RunAsync(new ProcessRequest
+        maxSize = Math.Clamp(maxSize, 16, 4096);
+        ProcessResult result;
+        try
         {
-            FileName = _locator.FfmpegPath!,
-            Arguments =
-            [
-                "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-ss", "1", "-i", inputPath,
-                "-frames:v", "1", "-an", "-sn",
-                "-vf", $"scale={Math.Max(16, maxSize)}:-2:flags=lanczos",
-                outputPath
-            ],
-            WorkingDirectory = _paths.TempDirectory,
-            Timeout = TimeSpan.FromSeconds(60),
-            MaxCapturedLines = 40
-        }, cancellationToken);
-        return result.Succeeded && File.Exists(outputPath) && new FileInfo(outputPath).Length > 0
-            ? outputPath
-            : null;
+            result = await _runner.RunAsync(new ProcessRequest
+            {
+                FileName = _locator.FfmpegPath!,
+                Arguments =
+                [
+                    "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-ss", "1", "-i", inputPath,
+                    "-frames:v", "1", "-an", "-sn",
+                    "-vf", $"scale={maxSize}:-2:flags=lanczos",
+                    outputPath
+                ],
+                WorkingDirectory = _paths.TempDirectory,
+                Timeout = TimeSpan.FromSeconds(60),
+                MaxCapturedLines = 40
+            }, cancellationToken);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
+        {
+            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+            return null;
+        }
+        if (result.Succeeded && File.Exists(outputPath) && new FileInfo(outputPath).Length > 0)
+            return outputPath;
+        try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+        return null;
+    }
+
+    // FF-19: canonical lowercase ids once at engine entry (settings are
+    // per-item clones; normalization is idempotent).
+    internal static void NormalizeSettings(OperationSettings settings)
+    {
+        static string Lower(string? value) => (value ?? "").Trim().ToLowerInvariant();
+        switch (settings)
+        {
+            case AudioToolSettings audio:
+                audio.OutputFormatId = Lower(audio.OutputFormatId);
+                audio.CodecId = Lower(audio.CodecId);
+                audio.EncoderId = Lower(audio.EncoderId);
+                break;
+            // VideoToolSettings normalization lives with the video tools
+            // (NormalizeVideoSettings in FFmpegToolsEngine.Video.cs).
+        }
     }
 
     public async Task<ValidationResult> ValidateAsync(ProcessingRequest request, CancellationToken cancellationToken = default)
     {
+        NormalizeSettings(request.Settings);
+        NormalizeVideoSettings(request.Settings);
         if (!_locator.IsAvailable)
             return ValidationResult.Failure("ffmpeg.tools.missing", _locator.Error ?? "FFmpeg is unavailable.");
         var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
@@ -180,8 +222,18 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         }
 
         if (settings.Tool == AudioToolOperation.ReduceNoise &&
-            settings.NoiseMethod == NoiseReductionMethod.Rnnoise && _rnnModelPath is null)
-            issues.Add(ValidationIssue.Error("audio.noise.model", "The bundled RNNoise model (std.rnnn) was not found."));
+            settings.NoiseMethod == NoiseReductionMethod.Rnnoise)
+        {
+            // FF-08: a configured RnnModelPath wins over the bundled model.
+            if (!string.IsNullOrWhiteSpace(settings.RnnModelPath))
+            {
+                if (!File.Exists(settings.RnnModelPath))
+                    issues.Add(ValidationIssue.Error("audio.noise.model.custom",
+                        "The RNNoise model file configured in settings does not exist.", "RnnModelPath"));
+            }
+            else if (_rnnModelPath is null)
+                issues.Add(ValidationIssue.Error("audio.noise.model", "The bundled RNNoise model (std.rnnn) was not found."));
+        }
 
         if (settings.Tool == AudioToolOperation.RemoveSilence)
         {
@@ -209,6 +261,9 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             var paths = MergePaths(request.InputPath, settings.MergeInputPaths);
             if (paths.Count < 2)
                 issues.Add(ValidationIssue.Error("audio.merge.count", "Add at least two audio files to merge."));
+            if (paths.Count > MaxAudioMergeInputs)
+                issues.Add(ValidationIssue.Error("audio.merge.count",
+                    $"At most {MaxAudioMergeInputs} files can be merged at once ({paths.Count} were given).", "MergeInputPaths"));
             var missing = paths.Where(p => !File.Exists(p)).ToList();
             if (missing.Count > 0)
                 issues.Add(ValidationIssue.Error("audio.merge.missing",
@@ -223,6 +278,15 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
                 issues.Add(ValidationIssue.Error("audio.samplerate", "Sample rate must be between 8000 and 192000 Hz."));
         }
 
+        // Sample rate / channels / bitrate are honored by several tools
+        // (not only ConvertChannelsAndRate); range-check them generally.
+        if (settings.SampleRate != 0 && settings.SampleRate is < 8000 or > 192000)
+            issues.Add(ValidationIssue.Error("audio.samplerate.range", "Sample rate must be between 8000 and 192000 Hz.", "SampleRate"));
+        if (settings.Channels is < 0 or > 8)
+            issues.Add(ValidationIssue.Error("audio.channels.range", "Channels must be between 0 (source) and 8.", "Channels"));
+        if (settings.BitrateKbps is < 8 or > 1536)
+            issues.Add(ValidationIssue.Error("audio.bitrate.range", "Bitrate must be between 8 and 1536 kbps.", "BitrateKbps"));
+
         if (settings.Tool == AudioToolOperation.EditMetadata &&
             settings.CoverArtPath is { Length: > 0 } cover && !File.Exists(cover))
             issues.Add(ValidationIssue.Error("audio.metadata.cover", "The selected cover art file does not exist."));
@@ -233,6 +297,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     public async Task<ProcessingResult> ProcessAsync(ProcessingRequest request, IProgress<ProcessingProgress> progress,
         CancellationToken cancellationToken = default)
     {
+        NormalizeSettings(request.Settings);
+        NormalizeVideoSettings(request.Settings);
         if (!_locator.IsAvailable)
             return ProcessingResult.Fail(_locator.Error ?? "FFmpeg is unavailable.");
         try
@@ -253,6 +319,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         catch (Exception ex)
         {
             _logger.LogError(ex, "Audio/video tool failed for {Input}", request.InputPath);
+            // FF-25: do not leave partial temp output behind on exceptions.
+            try { if (File.Exists(request.TempOutputPath)) File.Delete(request.TempOutputPath); } catch { }
             return ProcessingResult.Fail(FriendlyError(ex.Message), ex.ToString());
         }
     }
@@ -260,6 +328,14 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     private async Task<ProcessingResult> ProcessAudioToolAsync(ProcessingRequest request, AudioToolSettings settings,
         IProgress<ProcessingProgress> progress, CancellationToken cancellationToken)
     {
+        // FF-26: repeat the container CanWrite check on the process path;
+        // direct ProcessAsync calls must not trust queue pre-validation.
+        var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
+        if (!capabilities.Capability.Formats.Any(f =>
+                f.Category == MediaCategory.Audio && f.CanWrite &&
+                string.Equals(f.Id, settings.OutputFormatId, StringComparison.OrdinalIgnoreCase)))
+            return ProcessingResult.Fail("The selected audio output format is not available for writing.");
+
         return settings.Tool switch
         {
             AudioToolOperation.NormalizeLoudness => await ProcessLoudnessAsync(request, settings, progress, cancellationToken),
@@ -277,11 +353,28 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     private async Task<ProcessingResult> ProcessLoudnessAsync(ProcessingRequest request, AudioToolSettings settings,
         IProgress<ProcessingProgress> progress, CancellationToken cancellationToken)
     {
+        var warnings = new List<string>();
+        string filter;
+        // FF-08: honor a cached source measurement instead of always
+        // re-measuring the whole file. The cache carries integrated
+        // loudness only, so the filter is built with measured_I from the
+        // cache and linear mode (loudnorm defaults the remaining
+        // measured_* values); without a usable cache entry the full
+        // two-pass measurement runs as before.
+        double? cachedLufs = settings.MeasuredLoudnessAvailable && double.IsFinite(settings.MeasuredLufs)
+            ? settings.MeasuredLufs
+            : null;
+        if (cachedLufs is not null)
+        {
+            filter = $"loudnorm=I={F(settings.TargetLufs)}:TP={F(settings.TruePeakDb)}:LRA={F(settings.LoudnessRange)}:" +
+                     $"measured_I={F(cachedLufs.Value)}:linear=true";
+            warnings.Add($"Used the cached loudness measurement ({cachedLufs.Value:0.0} LUFS) instead of re-measuring the source.");
+        }
+        else
+        {
         progress.Report(ProcessingProgress.Indeterminate("Measuring integrated loudness…"));
         var measurement = await AnalyzeLoudnessAsync(request.InputPath, settings.TargetLufs, settings.TruePeakDb,
             settings.LoudnessRange, cancellationToken);
-        var warnings = new List<string>();
-        string filter;
         if (measurement is null)
         {
             filter = $"loudnorm=I={F(settings.TargetLufs)}:TP={F(settings.TruePeakDb)}:LRA={F(settings.LoudnessRange)}";
@@ -295,10 +388,11 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
                      $"measured_LRA={F(measurement.InputLra)}:measured_thresh={F(measurement.InputThresh)}:" +
                      $"offset={F(measurement.TargetOffset)}:linear=true";
         }
+        }
 
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", filter]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate > 0 ? settings.SampleRate : 48000, settings.Channels,
             copy: false, preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -314,10 +408,14 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         string filter;
         if (settings.NoiseMethod == NoiseReductionMethod.Rnnoise)
         {
-            if (_rnnModelPath is null)
-                return ProcessingResult.Fail("The bundled RNNoise model (std.rnnn) was not found.");
-            workDirectory = Path.GetDirectoryName(_rnnModelPath);
-            filter = "arnndn=m=std.rnnn";
+            // FF-08: RnnModelPath from settings wins over the bundled path.
+            var modelPath = ResolveEffectiveRnnModelPath(settings);
+            if (modelPath is null)
+                return ProcessingResult.Fail(!string.IsNullOrWhiteSpace(settings.RnnModelPath)
+                    ? "The RNNoise model file configured in settings does not exist."
+                    : "The bundled RNNoise model (std.rnnn) was not found.");
+            workDirectory = Path.GetDirectoryName(modelPath);
+            filter = $"arnndn=m={EscapeFilterValue(Path.GetFileName(modelPath))}";
         }
         else
         {
@@ -327,7 +425,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
 
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", filter]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy: false,
             preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -352,8 +450,12 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         }
 
         progress.Report(ProcessingProgress.Indeterminate("Detecting silent regions…"));
-        var silences = await DetectSilenceAsync(request.InputPath, settings.SilenceThresholdDb,
+        var (silences, detectionSucceeded, detectionError) = await DetectSilenceAsync(request.InputPath, settings.SilenceThresholdDb,
             settings.MinSilenceSeconds, duration, cancellationToken);
+        if (cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (!detectionSucceeded)
+            return ProcessingResult.Fail("Silence detection failed; the audio was not modified.", detectionError);
         var warnings = new List<string>();
         var filter = BuildSilenceRemovalFilter(silences, duration, Math.Clamp(settings.KeepSilenceMarginSeconds, 0, 2),
             warnings);
@@ -365,7 +467,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
 
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", filter]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy: false,
             preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -385,7 +487,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         var filter = $"atrim=start={F(settings.TrimStartSeconds)}:end={F(end)},asetpts=PTS-STARTPTS";
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", filter]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy: false,
             preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -399,38 +501,65 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         var paths = MergePaths(request.InputPath, settings.MergeInputPaths);
         if (paths.Count < 2)
             return ProcessingResult.Fail("Add at least two audio files to merge.");
+        if (paths.Count > MaxAudioMergeInputs)
+            return ProcessingResult.Fail($"At most {MaxAudioMergeInputs} files can be merged at once ({paths.Count} were given).");
+        // FF-13: probe every input first. [i:a] bound ALL audio streams of
+        // an input; the merge must use each file's first audio stream
+        // ([i:a:0]) and must substitute silence for files without audio
+        // instead of failing the whole filter graph.
+        var infos = new List<MediaInfo>();
         foreach (var path in paths)
         {
             if (!File.Exists(path)) return ProcessingResult.Fail($"The merge input does not exist: {Path.GetFileName(path)}");
+            var info = await _probe.InspectAsync(path, cancellationToken);
+            if (!info.IsReadable)
+                return ProcessingResult.Fail($"{Path.GetFileName(path)} could not be read: {info.Error}");
+            infos.Add(info);
         }
 
         var args = BuildAudioInput(paths[0]);
         for (var i = 1; i < paths.Count; i++)
             args.AddRange(["-i", paths[i]]);
 
-        var layout = settings.Channels == 1 ? "mono" : "stereo";
+        // FF-13: honor requested sample rate / channels; only fall back to
+        // the first audio input's format (48000/stereo as last resort) and
+        // say explicitly when inputs are converted to that common format.
+        var firstWithAudio = infos.FirstOrDefault(i => i.AudioCodec is not null);
+        var targetRate = settings.SampleRate > 0 ? settings.SampleRate
+            : firstWithAudio is { SampleRate: > 0 } ? firstWithAudio.SampleRate!.Value : 48000;
+        var layout = settings.Channels == 1 ? "mono"
+            : settings.Channels == 2 ? "stereo"
+            : firstWithAudio?.Channels == 1 ? "mono" : "stereo";
+        var warnings = new List<string>();
+        var needsConversion = infos.Any(i => i.AudioCodec is not null &&
+            (i.SampleRate is > 0 && i.SampleRate != targetRate ||
+             (i.Channels ?? 2) != (layout == "mono" ? 1 : 2)));
+        if (needsConversion)
+            warnings.Add($"Merge inputs are converted to {targetRate} Hz / {layout} to form one concatenated stream.");
+        var silentInputs = infos.Count(i => i.AudioCodec is null);
+        if (silentInputs > 0)
+            warnings.Add($"{silentInputs} merge input(s) have no audio stream and contribute silence of their duration.");
+
         var filters = new List<string>();
         for (var i = 0; i < paths.Count; i++)
-            filters.Add($"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts={layout}[a{i}]");
+        {
+            if (infos[i].AudioCodec is not null)
+                filters.Add($"[{i}:a:0]aresample={targetRate},aformat=sample_fmts=fltp:channel_layouts={layout}[a{i}]");
+            else
+            {
+                var duration = Math.Max(0.1, infos[i].DurationSeconds ?? 0);
+                filters.Add($"anullsrc=channel_layout={layout}:sample_rate={targetRate},atrim=duration={F(duration)},asetpts=PTS-STARTPTS[a{i}]");
+            }
+        }
         var inputs = string.Concat(Enumerable.Range(0, paths.Count).Select(i => $"[a{i}]"));
         filters.Add($"{inputs}concat=n={paths.Count}:v=0:a=1[aout]");
         args.AddRange(["-filter_complex", string.Join(";", filters), "-map", "[aout]", "-vn", "-sn", "-dn"]);
 
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
-            settings.SampleRate > 0 ? settings.SampleRate : 48000, settings.Channels,
+            targetRate, settings.Channels,
             copy: false, preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
-        var totalDuration = 0d;
-        foreach (var path in paths)
-        {
-            var info = await _probe.InspectAsync(path, cancellationToken);
-            totalDuration += info.DurationSeconds ?? 0;
-        }
-
-        var warnings = new List<string>
-        {
-            "Inputs are resampled to 48 kHz and converted to a common channel layout, then concatenated without gaps."
-        };
+        var totalDuration = infos.Sum(i => i.DurationSeconds ?? 0);
         return await ExecuteAudioAsync(request, settings, progress, args, totalDuration, warnings, null, cancellationToken);
     }
 
@@ -439,7 +568,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     {
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", "0:a:0?", "-vn", "-sn", "-dn"]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy: false,
             preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -477,7 +606,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             settings.MetaAlbumArtist, settings.MetaGenre, settings.MetaYear, settings.MetaComment,
             settings.MetaComposer, settings.MetaTrack, settings.MetaDisc);
 
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = copy ? string.Empty
+            : await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy, preserveMetadata: !removed);
         var warnings = new List<string>();
@@ -501,7 +631,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
                    CompatibilityMatrix.CanCopyAudio(settings.OutputFormatId, inputCodec);
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", $"0:a:{streamIndex}?", "-vn", "-sn", "-dn"]);
-        var encoder = ResolveAudioEncoder(settings.OutputFormatId);
+        var encoder = copy ? string.Empty
+            : await ResolveAudioEncoderAsync(settings, cancellationToken);
         AppendAudioOutput(args, request, settings.OutputFormatId, encoder, settings.BitrateKbps,
             settings.SampleRate, settings.Channels, copy,
             preserveMetadata: settings.MetadataMode != AudioMetadataMode.RemoveAll);
@@ -551,12 +682,13 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
 
             var issues = new List<ValidationIssue>();
             var input = request.InputInfo;
+            // FF-11: requested sample rate / channels are hard gates.
             if (settings.SampleRate > 0 && actual.SampleRate is > 0 && actual.SampleRate != settings.SampleRate)
-                issues.Add(ValidationIssue.Warning("audio.verify.samplerate",
-                    $"The output sample rate is {actual.SampleRate} Hz, expected {settings.SampleRate} Hz."));
+                return VerificationResult.Fail(
+                    $"The output sample rate is {actual.SampleRate} Hz, expected {settings.SampleRate} Hz.", actual);
             if (settings.Channels > 0 && actual.Channels is > 0 && actual.Channels != settings.Channels)
-                issues.Add(ValidationIssue.Warning("audio.verify.channels",
-                    $"The output has {actual.Channels} channel(s), expected {settings.Channels}."));
+                return VerificationResult.Fail(
+                    $"The output has {actual.Channels} channel(s), expected {settings.Channels}.", actual);
 
             var expectedDuration = settings.Tool switch
             {
@@ -589,9 +721,11 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
                 if (measured is not null)
                 {
                     var delta = Math.Abs(measured.InputI - settings.TargetLufs);
+                    // FF-11: loudness is a requested setting; missing it by
+                    // more than tolerance fails verification.
                     if (delta > 1.5)
-                        issues.Add(ValidationIssue.Warning("audio.verify.loudness",
-                            $"Measured integrated loudness is {measured.InputI:0.0} LUFS; the target was {settings.TargetLufs:0.0} LUFS."));
+                        return VerificationResult.Fail(
+                            $"Measured integrated loudness is {measured.InputI:0.0} LUFS; the target was {settings.TargetLufs:0.0} LUFS.", actual);
                     issues.Add(ValidationIssue.Info("audio.loudness.measured",
                         $"Measured {measured.InputI:0.0} LUFS, true peak {measured.InputTp:0.0} dBTP."));
                 }
@@ -656,6 +790,8 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     private void AppendAudioOutput(List<string> args, ProcessingRequest request, string formatId,
         string encoder, int bitrateKbps, int sampleRate, int channels, bool copy, bool preserveMetadata)
     {
+        // FF-19: canonical id so mp3/m4a/faststart/lossless checks hit.
+        formatId = (formatId ?? "").Trim().ToLowerInvariant();
         if (copy) args.AddRange(["-c:a", "copy"]);
         else
         {
@@ -675,10 +811,50 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         args.AddRange(["-f", muxer, request.TempOutputPath]);
     }
 
-    private static bool IsLosslessAudio(string formatId) => formatId is "wav" or "flac";
+    private static bool IsLosslessAudio(string formatId) =>
+        (formatId ?? "").Trim().ToLowerInvariant() is "wav" or "flac";
 
-    private string ResolveAudioEncoder(string formatId)
+    // B3: async end-to-end (no sync-over-async). B1: AvailableEncoders now
+    // contains only encoders whose probe succeeded, and this resolver never
+    // returns an encoder outside that set; callers that stream-copy ignore
+    // the returned encoder and must not resolve one at all in that case.
+    //
+    // FF-08: explicitly requested AudioToolSettings.CodecId/EncoderId are
+    // honored when compatible with the output format (requested encoder
+    // first, then requested codec's best encoder), ahead of the
+    // format-driven default. Incompatible requests (including the class
+    // defaults pcm_s16le against e.g. mp3 output) fall back to the
+    // format-driven resolution, preserving previous behavior for jobs
+    // that never set them.
+    private async Task<string> ResolveAudioEncoderAsync(AudioToolSettings settings, CancellationToken cancellationToken) =>
+        await ResolveAudioEncoderAsync(settings.OutputFormatId, settings.CodecId, settings.EncoderId, cancellationToken);
+
+    private async Task<string> ResolveAudioEncoderAsync(string formatId, string? codecId, string? encoderId,
+        CancellationToken cancellationToken)
     {
+        formatId = (formatId ?? "").Trim().ToLowerInvariant();
+        codecId = (codecId ?? "").Trim().ToLowerInvariant();
+        encoderId = (encoderId ?? "").Trim().ToLowerInvariant();
+        var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
+        var availableForRequest = capabilities.AvailableEncoders;
+        if (encoderId.Length > 0 && availableForRequest.Contains(encoderId))
+        {
+            var ownerCodec = capabilities.Capability.AudioCodecs
+                .FirstOrDefault(c => c.Encoders.Any(e => string.Equals(e.Id, encoderId, StringComparison.OrdinalIgnoreCase)));
+            var ownerCodecId = ownerCodec?.Id ?? CodecCatalog.FindEncoder(encoderId)?.CodecId;
+            if (ownerCodecId is not null && CompatibilityMatrix.IsAudioCodecCompatible(formatId, ownerCodecId))
+                return encoderId;
+        }
+        if (codecId.Length > 0 && !OperationSettings.IsStreamCopy(codecId) &&
+            CompatibilityMatrix.IsAudioCodecCompatible(formatId, codecId))
+        {
+            var requestedCodec = capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
+                string.Equals(c.Id, codecId, StringComparison.OrdinalIgnoreCase));
+            var requestedEncoder = requestedCodec?.Encoders
+                .Where(e => e.IsAvailable).OrderBy(e => e.Priority).FirstOrDefault();
+            if (requestedEncoder is not null) return requestedEncoder.Id;
+        }
+
         var preferred = formatId switch
         {
             "wav" => "pcm_s16le",
@@ -690,7 +866,7 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             "opus" => "libopus",
             _ => "aac"
         };
-        var available = _capabilities.GetAsync().GetAwaiter().GetResult().AvailableEncoders;
+        var available = (await _capabilities.GetAsync(cancellationToken: cancellationToken)).AvailableEncoders;
         if (available.Contains(preferred)) return preferred;
         var fallback = formatId switch
         {
@@ -702,10 +878,12 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             "wav" => new[] { "pcm_s16le" },
             _ => Array.Empty<string>()
         };
-        return fallback.FirstOrDefault(available.Contains) ?? preferred;
+        var resolved = fallback.FirstOrDefault(available.Contains);
+        return resolved ?? throw new InvalidOperationException(
+            $"No usable audio encoder is available for {formatId} output.");
     }
 
-    private static string? CodecForAudioFormat(string formatId) => formatId switch
+    private static string? CodecForAudioFormat(string formatId) => (formatId ?? "").Trim().ToLowerInvariant() switch
     {
         "mp3" => "mp3",
         "m4a" => "aac",
@@ -762,12 +940,22 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         {
             using var document = JsonDocument.Parse(text[start..(end + 1)]);
             var root = document.RootElement;
+            // FF-14: every measurement is required for the two-pass
+            // linear path. A missing/unparseable/non-finite value (e.g.
+            // ffmpeg's "-inf" for silent or short inputs) makes the
+            // whole measurement missing, so callers fall back to the
+            // single-pass filter with a warning instead of feeding
+            // defaulted zeros into measured_* with linear=true.
+            var inputI = ReadDouble(root, "input_i");
+            var inputTp = ReadDouble(root, "input_tp");
+            var inputLra = ReadDouble(root, "input_lra");
+            var inputThresh = ReadDouble(root, "input_thresh");
+            var targetOffset = ReadDouble(root, "target_offset");
+            if (inputI is null || inputTp is null || inputLra is null ||
+                inputThresh is null || targetOffset is null)
+                return null;
             return new LoudnessMeasurement(
-                ReadDouble(root, "input_i"),
-                ReadDouble(root, "input_tp"),
-                ReadDouble(root, "input_lra"),
-                ReadDouble(root, "input_thresh"),
-                ReadDouble(root, "target_offset"));
+                inputI.Value, inputTp.Value, inputLra.Value, inputThresh.Value, targetOffset.Value);
         }
         catch (JsonException)
         {
@@ -775,40 +963,38 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         }
     }
 
-    private static double ReadDouble(JsonElement element, string property)
+    // FF-14: null when the property is missing, unparseable, or
+    // non-finite (including ffmpeg's "-inf"/"inf" spellings for silent
+    // inputs, which double.TryParse may accept as infinity values).
+    private static double? ReadDouble(JsonElement element, string property)
     {
-        if (!element.TryGetProperty(property, out var value)) return 0;
-        var text = value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
-        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : 0;
+        if (!element.TryGetProperty(property, out var value)) return null;
+        if (value.ValueKind == JsonValueKind.Number)
+            return value.TryGetDouble(out var number) && double.IsFinite(number) ? number : null;
+        if (value.ValueKind != JsonValueKind.String) return null;
+        var text = value.GetString()?.Trim();
+        if (string.IsNullOrEmpty(text)) return null;
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)) return null;
+        return double.IsFinite(parsed) ? parsed : null;
     }
 
-    private async Task<List<SilenceRegion>> DetectSilenceAsync(string path, double thresholdDb,
-        double minSilenceSeconds, double duration, CancellationToken cancellationToken)
+    // FF-04: silence detection STREAMS stderr line-by-line (the runner's
+    // bounded capture keeps only the tail, which previously evicted every
+    // region past ~600 on pause-heavy files with no warning). A failed or
+    // timed-out analysis is reported as a failure, never as "no silences".
+    private async Task<(List<SilenceRegion> Regions, bool Succeeded, string? Error)> DetectSilenceAsync(
+        string path, double thresholdDb, double minSilenceSeconds, double duration, CancellationToken cancellationToken)
     {
-        var result = await _runner.RunAsync(new ProcessRequest
-        {
-            FileName = _locator.FfmpegPath!,
-            Arguments =
-            [
-                "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
-                "-i", path, "-map", "0:a:0?", "-vn", "-sn", "-dn",
-                "-af", $"silencedetect=noise={F(thresholdDb)}dB:d={F(minSilenceSeconds)}",
-                "-f", "null", "-"
-            ],
-            WorkingDirectory = _paths.TempDirectory,
-            Timeout = TimeSpan.FromHours(4),
-            MaxCapturedLines = 1200
-        }, cancellationToken);
         var regions = new List<SilenceRegion>();
         double? start = null;
-        foreach (var line in result.StandardError.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        void OnLine(string line)
         {
             var startMatch = Regex.Match(line, @"silence_start:\s*(-?[0-9.]+)");
             if (startMatch.Success &&
                 double.TryParse(startMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var s))
             {
                 start = Math.Max(0, s);
-                continue;
+                return;
             }
 
             var endMatch = Regex.Match(line, @"silence_end:\s*(-?[0-9.]+)");
@@ -821,13 +1007,37 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             }
         }
 
+        var result = await _runner.RunStreamingAsync(new ProcessRequest
+        {
+            FileName = _locator.FfmpegPath!,
+            Arguments =
+            [
+                "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+                "-i", path, "-map", "0:a:0?", "-vn", "-sn", "-dn",
+                "-af", $"silencedetect=noise={F(thresholdDb)}dB:d={F(minSilenceSeconds)}",
+                "-f", "null", "-"
+            ],
+            WorkingDirectory = _paths.TempDirectory,
+            Timeout = TimeSpan.FromHours(4),
+            MaxCapturedLines = 10
+        }, null, OnLine, cancellationToken);
+
         if (start is not null)
         {
             var end = duration > 0 ? duration : start.Value;
             if (end > start.Value) regions.Add(new SilenceRegion(start.Value, end));
         }
 
-        return regions;
+        var succeeded = result.Succeeded && !result.TimedOut && !result.WasCancelled;
+        string? error = null;
+        if (!succeeded)
+        {
+            var tail = result.StandardError ?? "";
+            error = tail.Length > 500 ? tail[^500..] : tail;
+            if (string.IsNullOrWhiteSpace(error))
+                error = result.TimedOut ? "Silence detection timed out." : "Silence detection failed.";
+        }
+        return (regions, succeeded, error);
     }
 
     private static string? BuildSilenceRemovalFilter(IReadOnlyList<SilenceRegion> silences, double duration,
@@ -850,6 +1060,32 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
             return "atrim=start=0:end=0.05,asetpts=PTS-STARTPTS";
         }
 
+        // FF-26: cap the filtercomplex argument length. Thousands of
+        // regions would otherwise approach the ~32k Windows command-line
+        // ceiling and fail opaquely; instead merge across the smallest
+        // gaps between kept segments (brief silences are retained) until
+        // the aselect expression fits a safe budget, and say so.
+        const int maxExpressionChars = 8000;
+        int ApproxLength() => keep.Sum(k => F(k.Start).Length + F(k.End).Length + 16);
+        var mergedGaps = 0;
+        while (keep.Count > 2 && ApproxLength() > maxExpressionChars)
+        {
+            var smallestGap = 0;
+            var smallestGapSize = double.MaxValue;
+            for (var i = 0; i + 1 < keep.Count; i++)
+            {
+                var gap = keep[i + 1].Start - keep[i].End;
+                if (gap < smallestGapSize) { smallestGapSize = gap; smallestGap = i; }
+            }
+            keep[smallestGap] = (keep[smallestGap].Start, keep[smallestGap + 1].End);
+            keep.RemoveAt(smallestGap + 1);
+            mergedGaps++;
+        }
+        if (mergedGaps > 0)
+            warnings.Add($"The silence map was simplified by merging {mergedGaps} very short silent gap(s) to keep the filter within safe limits.");
+        if (ApproxLength() > maxExpressionChars)
+            warnings.Add("The silence map is unusually large; the filter was kept as-is and may be slow to build.");
+
         var expression = string.Join("+", keep.Select(k =>
             $"between(t,{F(k.Start)},{F(k.End)})"));
         return $"aselect='{expression}',asetpts=N/SR/TB";
@@ -867,6 +1103,21 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
     }
 
     private static string F(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private string? ResolveEffectiveRnnModelPath(AudioToolSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.RnnModelPath))
+            return File.Exists(settings.RnnModelPath) ? settings.RnnModelPath : null;
+        return _rnnModelPath;
+    }
+
+    private static string EscapeFilterValue(string value)
+    {
+        var backslash = ((char)92).ToString();
+        return value.Replace(backslash, backslash + backslash, StringComparison.Ordinal)
+             .Replace("'", backslash + "'", StringComparison.Ordinal)
+             .Replace(":", backslash + ":", StringComparison.Ordinal);
+    }
 
     private string? ResolveRnnModelPath()
     {
@@ -917,63 +1168,6 @@ public sealed partial class FFmpegToolsEngine : IProcessingEngine
         double TargetOffset);
 
     private sealed record SilenceRegion(double Start, double End);
-
-    private sealed class FFmpegProgressParser
-    {
-        private readonly double _duration;
-        private readonly IProgress<ProcessingProgress> _progress;
-        private readonly long _started = Environment.TickCount64;
-        private long _lastReport;
-        private double _lastFraction = -1;
-        private string? _speed;
-
-        public FFmpegProgressParser(double duration, IProgress<ProcessingProgress> progress)
-        {
-            _duration = duration;
-            _progress = progress;
-        }
-
-        public void ParseLine(string line)
-        {
-            var index = line.IndexOf('=');
-            if (index <= 0) return;
-            var key = line[..index].Trim();
-            var value = line[(index + 1)..].Trim();
-            switch (key)
-            {
-                case "out_time_us":
-                case "out_time_ms":
-                    if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var micros) && _duration > 0)
-                    {
-                        var seconds = micros / 1_000_000.0;
-                        Report(Math.Clamp(seconds / _duration, 0, 0.99), seconds);
-                    }
-                    break;
-                case "speed":
-                    _speed = value;
-                    break;
-                case "progress" when value == "end":
-                    _progress.Report(ProcessingProgress.Percent(1, "Finalizing…"));
-                    break;
-            }
-        }
-
-        private void Report(double fraction, double seconds)
-        {
-            var now = Environment.TickCount64;
-            if (now - _lastReport < 180 && Math.Abs(fraction - _lastFraction) < 0.005) return;
-            _lastReport = now;
-            _lastFraction = fraction;
-            var message = _duration > 0
-                ? $"{FormatTime(seconds)} of {FormatTime(_duration)}{(_speed is null ? "" : " · " + _speed)}"
-                : "Processing…";
-            _progress.Report(ProcessingProgress.Percent(fraction, message));
-        }
-
-        private static string FormatTime(double seconds) => seconds >= 3600
-            ? TimeSpan.FromSeconds(seconds).ToString(@"h\:mm\:ss")
-            : TimeSpan.FromSeconds(seconds).ToString(@"m\:ss");
-    }
 
     private static string FormatBytes(long bytes) => bytes >= 1024L * 1024
         ? $"{bytes / 1024d / 1024:0.0} MB"

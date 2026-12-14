@@ -26,7 +26,8 @@ public enum PipelineFieldKind
     AudioCodec = 7,
     Model = 8,
     OcrModel = 9,
-    Slider = 10
+    Slider = 10,
+    MultilineText = 11
 }
 
 public sealed record PipelineChoice(string Value, string LabelKey);
@@ -62,6 +63,7 @@ public sealed record PipelineActionDescriptor
     public IReadOnlyList<PipelineFieldDescriptor> Fields { get; init; } = [];
     public bool IsTerminal { get; init; }
     public bool RequiresModel { get; init; }
+    public bool IsSource { get; init; }
 }
 
 public static class PipelineActionIds
@@ -85,6 +87,7 @@ public static class PipelineActionIds
     public const string ArchiveCreate = "archive.create";
     public const string ArchiveRepackage = "archive.repackage";
     public const string ArchiveExtract = "archive.extract";
+    public const string ImageGenerate = "image.generate";
 }
 
 public static class PipelineActionRegistry
@@ -165,7 +168,8 @@ public static class PipelineActionRegistry
                 Bool("PreserveAnimation", "Preserve animation"),
                 Bool("FlattenAnimation", "Keep one frame"),
                 Choice("TransparencyMode", "Transparency", ("Preserve", "Preserve"), ("Flatten", "Flatten")),
-                Text("BackgroundColor", "Background colour")
+                Text("BackgroundColor", "Background colour"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -193,7 +197,8 @@ public static class PipelineActionRegistry
                     ("Bicubic", "Bicubic"), ("Lanczos", "Lanczos"), ("MitchellNetravali", "Mitchell-Netravali")),
                 Bool("PreserveMetadata", "Preserve metadata"),
                 Choice("TransparencyMode", "Transparency", ("Preserve", "Preserve"), ("Flatten", "Flatten")),
-                Text("BackgroundColor", "Background colour")
+                Text("BackgroundColor", "Background colour"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -219,7 +224,8 @@ public static class PipelineActionRegistry
                 Choice("ExecutionProvider", "Execution provider", ("Auto", "Automatic"), ("Cpu", "CPU"),
                     ("DirectML", "DirectML"), ("Vulkan", "Vulkan")),
                 Bool("PreserveAlpha", "Preserve alpha"),
-                Number("OutputQuality", "Output quality", 1, 100)
+                Number("OutputQuality", "Output quality", 1, 100),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -244,7 +250,8 @@ public static class PipelineActionRegistry
                     ("Bicubic", "Bicubic"), ("Lanczos", "Lanczos"), ("MitchellNetravali", "Mitchell-Netravali")),
                 Choice("ScaleFactor", "Scale", ("2", "2×"), ("3", "3×"), ("4", "4×")),
                 Bool("PreserveAlpha", "Preserve alpha"),
-                Number("OutputQuality", "Output quality", 1, 100)
+                Number("OutputQuality", "Output quality", 1, 100),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -286,7 +293,7 @@ public static class PipelineActionRegistry
                 Conditional(Text("WatermarkText", "Watermark text"), "Tool", "BatchEdit"),
                 Conditional(Text("WatermarkPosition", "Watermark position"), "Tool", "BatchEdit"),
                 Conditional(Number("WatermarkOpacity", "Watermark opacity", 0, 1, 0.05), "Tool", "BatchEdit"),
-                Conditional(Model("BackgroundModelId", "Background model", ModelTask.ImageRestore), "Tool", "RemoveBackground"),
+                // No background-model picker: removal always uses the bundled u2netp segmentation model (ImageToolsEngine).
                 Conditional(Text("BackgroundColor", "Background colour"), "Tool", "RemoveBackground"),
                 Conditional(Choice("ExecutionProvider", "Execution provider", ("Auto", "Automatic"), ("Cpu", "CPU"),
                     ("DirectML", "DirectML"), ("Vulkan", "Vulkan")), "Tool", "RemoveBackground"),
@@ -294,7 +301,8 @@ public static class PipelineActionRegistry
                 Conditional(Text("MetaCopyright", "Copyright"), "Tool", "EditMetadata"),
                 Conditional(Text("MetaArtist", "Artist"), "Tool", "EditMetadata"),
                 Conditional(Text("MetaComment", "Comment"), "Tool", "EditMetadata"),
-                Conditional(Bool("RemoveAllMetadata", "Remove all metadata"), "Tool", "EditMetadata")
+                Conditional(Bool("RemoveAllMetadata", "Remove all metadata"), "Tool", "EditMetadata"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -324,7 +332,8 @@ public static class PipelineActionRegistry
                 Number("FrameRate", "Frame rate", 0, 240, 0.001),
                 Choice("Preset", "Quality preset", ("Fast", "Fast"), ("Balanced", "Balanced"), ("HighQuality", "High quality")),
                 Bool("PreserveMetadata", "Preserve metadata"),
-                Bool("FastStart", "Web fast start")
+                Bool("FastStart", "Web fast start"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -359,7 +368,8 @@ public static class PipelineActionRegistry
                 Conditional(Bool("PreserveAspectRatio", "Preserve aspect ratio"), "Tool", "ResizeFrameRate"),
                 Conditional(Number("FrameRate", "Frame rate", 0, 240, 0.001), "Tool", "ResizeFrameRate"),
                 Conditional(Number("StabilizationStrength", "Stabilisation", 0, 1, 0.05), "Tool", "Stabilize"),
-                Conditional(Number("ToneMapPeakNits", "Tone-map peak", 80, 10000), "Tool", "HdrToSdr")
+                Conditional(Number("ToneMapPeakNits", "Tone-map peak", 80, 10000), "Tool", "HdrToSdr"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -386,7 +396,8 @@ public static class PipelineActionRegistry
                 Bool("EnableTemporalStability", "Temporal stability"),
                 Number("TemporalStabilityStrength", "Stability strength", 0, 100),
                 AudioCodec("AudioCodecId", "Audio codec", "ContainerFormatId"),
-                Number("AudioBitrateKbps", "Audio bitrate", 32, 512)
+                Number("AudioBitrateKbps", "Audio bitrate", 32, 512),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -412,7 +423,8 @@ public static class PipelineActionRegistry
                 Choice("ExecutionProvider", "Execution provider", ("Auto", "Automatic"), ("Cpu", "CPU"),
                     ("DirectML", "DirectML"), ("Vulkan", "Vulkan")),
                 AudioCodec("AudioCodecId", "Audio codec", "ContainerFormatId"),
-                Number("AudioBitrateKbps", "Audio bitrate", 32, 512)
+                Number("AudioBitrateKbps", "Audio bitrate", 32, 512),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -433,7 +445,8 @@ public static class PipelineActionRegistry
             Fields =
             [
                 Number("ThumbnailTimeSeconds", "Time", 0, 86400, 0.01),
-                Format("ThumbnailFormatId", "Format", MediaCategory.Image)
+                Format("ThumbnailFormatId", "Format", MediaCategory.Image),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -452,7 +465,8 @@ public static class PipelineActionRegistry
                 Number("GifStartSeconds", "Start", 0, 86400, 0.01),
                 Number("GifEndSeconds", "End", 0, 86400, 0.01),
                 Number("GifFps", "Frame rate", 1, 60),
-                Number("GifWidth", "Width", 32, 4096)
+                Number("GifWidth", "Width", 32, 4096),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -472,7 +486,8 @@ public static class PipelineActionRegistry
                 Number("BitrateKbps", "Bitrate", 32, 512),
                 Number("Quality", "Quality", 0, 10),
                 Number("SampleRate", "Sample rate", 0, 384000),
-                Number("Channels", "Channels", 0, 8)
+                Number("Channels", "Channels", 0, 8),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -505,7 +520,8 @@ public static class PipelineActionRegistry
                 Conditional(Number("Channels", "Channels", 0, 8), "Tool", "ConvertChannelsAndRate"),
                 Conditional(Number("BitrateKbps", "Bitrate", 32, 512), "Tool", "ConvertChannelsAndRate", "ExtractFromVideo"),
                 Conditional(Number("AudioStreamIndex", "Audio stream", 0, 64), "Tool", "ExtractFromVideo"),
-                Conditional(Bool("CopyAudioStream", "Copy audio stream"), "Tool", "ExtractFromVideo")
+                Conditional(Bool("CopyAudioStream", "Copy audio stream"), "Tool", "ExtractFromVideo"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -523,7 +539,8 @@ public static class PipelineActionRegistry
             [
                 Format("OutputFormatId", "Output format", MediaCategory.Document),
                 Text("Title", "Title"),
-                Text("Author", "Author")
+                Text("Author", "Author"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -542,7 +559,8 @@ public static class PipelineActionRegistry
                 Format("OutputFormatId", "Output format", MediaCategory.Ebook),
                 Text("Title", "Title"),
                 Text("Author", "Author"),
-                Text("Language", "Language")
+                Text("Language", "Language"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -564,7 +582,8 @@ public static class PipelineActionRegistry
                 Bool("GeneratePdf", "Generate PDF companion"),
                 Choice("ExecutionProvider", "Execution provider", ("Auto", "Automatic"), ("Cpu", "CPU"),
                     ("DirectML", "DirectML"), ("Vulkan", "Vulkan")),
-                Text("DocumentName", "Document name")
+                Text("DocumentName", "Document name"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -582,7 +601,8 @@ public static class PipelineActionRegistry
             [
                 Format("OutputFormatId", "Output format", MediaCategory.Archive),
                 Slider("CompressionLevel", "Compression level", 0, 9),
-                Bool("PreserveDirectoryStructure", "Preserve folder structure")
+                Bool("PreserveDirectoryStructure", "Preserve folder structure"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -600,7 +620,8 @@ public static class PipelineActionRegistry
             [
                 Format("OutputFormatId", "Output format", MediaCategory.Archive),
                 Slider("CompressionLevel", "Compression level", 0, 9),
-                Bool("PreserveDirectoryStructure", "Preserve folder structure")
+                Bool("PreserveDirectoryStructure", "Preserve folder structure"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
             ]
         },
         new()
@@ -615,18 +636,67 @@ public static class PipelineActionRegistry
             OutputType = PipelineMediaType.Folder,
             IsTerminal = true,
             CreateSettings = () => new ArchiveConversionSettings { Action = ArchiveAction.Extract },
-            Fields = []
+            Fields =
+            [
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder")
+            ]
+        },
+        new()
+        {
+            Id = PipelineActionIds.ImageGenerate,
+            Category = PipelineActionCategory.Images,
+            TitleKey = "Generate image",
+            DescriptionKey = "Create images from a text prompt.",
+            IconGlyph = "\uE91B",
+            Operation = OperationKind.GenerateImage,
+            InputTypes = [],
+            OutputType = PipelineMediaType.Image,
+            IsSource = true,
+            RequiresModel = true,
+            CreateSettings = () => new ImageGenerationSettings
+            {
+                Prompt = "A cozy cabin in snowy mountains at dusk, warm light in windows, cinematic",
+                BatchCount = 1
+            },
+            Fields =
+            [
+                MultilineText("Prompt", "Prompt"),
+                MultilineText("NegativePrompt", "Negative prompt"),
+                Model("ModelId", "Image model", ModelTask.ImageGeneration),
+                Number("BatchCount", "Images to generate", 1, 16),
+                Number("Width", "Width", 256, 4096, 8),
+                Number("Height", "Height", 256, 4096, 8),
+                Slider("Steps", "Steps", 1, 150),
+                Decimal("Guidance", "Guidance", 0, 30, 0.5),
+                Number("Seed", "Seed", -1, int.MaxValue),
+                Format("OutputFormatId", "Output format", MediaCategory.Image),
+                Bool("HideOutputFiles", "Hide generated files"),
+                Bool("UseInputFolderAsOutput", "Use output folder = input folder"),
+                Choice("ExecutionProvider", "Execution provider", ("Auto", "Automatic"), ("Cpu", "CPU"),
+                    ("DirectML", "DirectML"), ("Vulkan", "Vulkan"))
+            ]
         }
     ];
 
     private static PipelineFieldDescriptor Text(string property, string label, string? placeholder = null) =>
         new() { PropertyName = property, LabelKey = label, Kind = PipelineFieldKind.Text, Placeholder = placeholder };
 
+    private static PipelineFieldDescriptor MultilineText(string property, string label, string? placeholder = null) =>
+        new() { PropertyName = property, LabelKey = label, Kind = PipelineFieldKind.MultilineText, Placeholder = placeholder };
+
     private static PipelineFieldDescriptor Number(string property, string label, double min, double max,
         double step = 1) =>
         new()
         {
             PropertyName = property, LabelKey = label, Kind = PipelineFieldKind.Integer,
+            Minimum = min, Maximum = max, Step = step
+        };
+
+    private static PipelineFieldDescriptor Decimal(string property, string label, double min, double max,
+        double step = 1) =>
+        new()
+        {
+            PropertyName = property, LabelKey = label, Kind = PipelineFieldKind.Decimal,
             Minimum = min, Maximum = max, Step = step
         };
 

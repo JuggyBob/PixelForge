@@ -121,9 +121,46 @@ public sealed class MediaInspector : IMediaInspector
     {
         FilePath = fileInfo.FullName,
         FileName = fileInfo.Name,
-        Extension = fileInfo.Extension.ToLowerInvariant(),
+        Extension = ResolveDetectedExtension(info, fileInfo),
         FileSizeBytes = fileInfo.Length
     };
+
+    // The extension on MediaInfo is the detected/content extension when an
+    // engine produced one; the filename extension is only a fallback. Most
+    // engines copy the filename extension into Extension and report the
+    // sniffed content in FormatId, so a FormatId whose known extensions do
+    // not include the filename extension yields that format's primary
+    // extension (e.g. WebP content in a ".jpg" file -> ".webp"). Alias
+    // filename extensions of the same format (.jpeg, .tif, .m4v) keep the
+    // filename extension so they are not reported as mismatches.
+    private static string ResolveDetectedExtension(MediaInfo info, FileInfo fileInfo)
+    {
+        var fileExtension = fileInfo.Extension.ToLowerInvariant();
+        var reported = string.IsNullOrWhiteSpace(info.Extension)
+            ? null
+            : NormalizeExtension(info.Extension);
+        if (reported is not null && !string.Equals(reported, fileExtension, StringComparison.OrdinalIgnoreCase))
+            return reported;
+
+        var definition = FindFormatDefinition(info.FormatId);
+        if (definition is not null && !IsExtensionOf(definition, fileExtension))
+            return NormalizeExtension(definition.Extension);
+
+        return reported ?? fileExtension;
+    }
+
+    private static FormatDefinition? FindFormatDefinition(string? formatId) =>
+        FormatCatalog.FindById(formatId) ?? ContentFormatCatalog.FindById(formatId);
+
+    private static bool IsExtensionOf(FormatDefinition definition, string extension) =>
+        string.Equals(definition.Extension, extension, StringComparison.OrdinalIgnoreCase) ||
+        definition.KnownExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+
+    private static string NormalizeExtension(string extension)
+    {
+        var value = extension.Trim().ToLowerInvariant();
+        return value.StartsWith('.') ? value : "." + value;
+    }
 
     private static MediaInfo CreateUnreadable(string path, MediaCategory category, string error, long size = 0) => new()
     {

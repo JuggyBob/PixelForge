@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace PixelForge.Domain.Models;
 
 public sealed class ProcessingJob
@@ -64,8 +66,64 @@ public sealed class ProcessingJob
         OperationKind.ImageProcess => "Image processing",
         OperationKind.VideoProcess => "Video processing",
         OperationKind.OcrDocument => "OCR document",
+        OperationKind.GenerateImage => "Image generation",
         _ => "Processing"
     };
+
+    // Deep-enough copy for cross-thread/event use (DOM-02): scalar fields,
+    // the item list, each item's collections, each item's MediaInfo
+    // Streams/Tags collections, and Settings via Clone() (whose
+    // list-bearing clones deep-copy their collections) are all copied, so
+    // the snapshot shares no mutable collection with the live job.
+    // Callers must hold lock(this) while snapshotting a live job so the
+    // Items list cannot change mid-copy.
+    public ProcessingJob Snapshot()
+    {
+        var snapshot = new ProcessingJob
+        {
+            Id = Id,
+            Operation = Operation,
+            Title = Title,
+            State = State,
+            CreatedAt = CreatedAt,
+            StartedAt = StartedAt,
+            CompletedAt = CompletedAt,
+            Settings = Settings?.Clone() ?? new ImageConversionSettings(),
+            EngineId = EngineId,
+            OutputDirectory = OutputDirectory,
+            Error = Error,
+            ErrorDetails = ErrorDetails,
+            SourcePath = SourcePath,
+            PreserveRelativePaths = PreserveRelativePaths,
+            PipelineId = PipelineId,
+            PipelineName = PipelineName,
+            PipelineStep = PipelineStep,
+            PipelineStepCount = PipelineStepCount,
+            BatchSummary = BatchSummary
+        };
+        foreach (var item in Items ?? [])
+            snapshot.Items.Add(item.Snapshot());
+        return snapshot;
+    }
+
+    /// <summary>
+    /// DOM-13: domain enforcement that the duplicated Operation field agrees
+    /// with Settings.Operation. Chosen over deriving Operation from Settings:
+    /// Operation is also persisted as its own SQLite ordinal and Settings is
+    /// settable after construction, so derivation would silently rewrite
+    /// stored history when settings are mutated. Least-breaking contract:
+    /// callers validate the pair at boundaries instead of trusting either
+    /// field alone.
+    /// </summary>
+    public ValidationResult ValidatePair()
+    {
+        if (Settings is null)
+            return ValidationResult.Failure("operation.settings_missing", "Job settings are missing.");
+        return Settings.Operation == Operation
+            ? ValidationResult.Success()
+            : ValidationResult.Failure("operation.settings_mismatch",
+                $"Job operation {Operation} does not match its settings operation {Settings.Operation}.");
+    }
 }
 
 public sealed class JobItem
@@ -81,6 +139,9 @@ public sealed class JobItem
     public JobItemState State { get; set; } = JobItemState.Pending;
     public double Progress { get; set; }
     public string? Message { get; set; }
+    /// <summary>Latest step-preview frame (base64 PNG) while running.
+    /// Transient UI state; not persisted.</summary>
+    public string? PreviewBase64 { get; set; }
     public string? Error { get; set; }
     public string? ErrorDetails { get; set; }
     public string? ErrorCategory { get; set; }
@@ -115,6 +176,68 @@ public sealed class JobItem
         JobItemState.Running => Message ?? "Processing",
         _ => "Waiting"
     };
+
+    // See ProcessingJob.Snapshot(): copies every field so a snapshot item
+    // can be handed to another thread (event payload or repository write)
+    // without observing later worker mutations of the live item.
+    public JobItem Snapshot() => new()
+    {
+        Id = Id,
+        JobId = JobId,
+        InputPath = InputPath,
+        FileName = FileName,
+        RelativeDirectory = RelativeDirectory,
+        PreferredOutputName = PreferredOutputName,
+        OutputPath = OutputPath,
+        TempPath = TempPath,
+        State = State,
+        Progress = Progress,
+        Message = Message,
+        PreviewBase64 = PreviewBase64,
+        Error = Error,
+        ErrorDetails = ErrorDetails,
+        ErrorCategory = ErrorCategory,
+        EngineLog = EngineLog,
+        RequestedProvider = RequestedProvider,
+        ActualProvider = ActualProvider,
+        FallbackReason = FallbackReason,
+        RuntimeVersion = RuntimeVersion,
+        ModelId = ModelId,
+        SkipReason = SkipReason,
+        StartedAt = StartedAt,
+        CompletedAt = CompletedAt,
+        Duration = Duration,
+        InputBytes = InputBytes,
+        OutputBytes = OutputBytes,
+        Attempt = Attempt,
+        // DOM-02: deep-copy MediaInfo collections (Streams/Tags), not a
+        // shallow record copy that would share the live lists/dictionaries.
+        InputInfo = CopyInfo(InputInfo),
+        OutputInfo = CopyInfo(OutputInfo),
+        OutputFormatId = OutputFormatId,
+        Warnings = (Warnings ?? []).ToList(),
+        AdditionalOutputPaths = AdditionalOutputPaths is null ? [] : [.. AdditionalOutputPaths],
+        VerificationSummary = VerificationSummary,
+        IsBatchChild = IsBatchChild,
+        SortOrder = SortOrder
+    };
+
+    private static MediaInfo? CopyInfo(MediaInfo? info)
+    {
+        if (info is null) return null;
+        // Preserve the source dictionary's comparer when it is a Dictionary
+        // (producers use OrdinalIgnoreCase); fall back to a plain copy.
+        var tags = info.Tags is null
+            ? new Dictionary<string, string>()
+            : info.Tags is Dictionary<string, string> dict
+                ? new Dictionary<string, string>(dict, dict.Comparer)
+                : new Dictionary<string, string>(info.Tags);
+        return info with
+        {
+            Streams = info.Streams is null ? [] : [.. info.Streams],
+            Tags = tags
+        };
+    }
 }
 
 public sealed record JobInput
@@ -139,8 +262,26 @@ public sealed record JobRequest
     public string? PipelineName { get; init; }
     public int PipelineStep { get; init; }
     public int PipelineStepCount { get; init; }
+
+    /// <summary>DOM-13: see ProcessingJob.ValidatePair: enforces Operation == Settings.Operation.</summary>
+    public ValidationResult ValidatePair()
+    {
+        if (Settings is null)
+            return ValidationResult.Failure("operation.settings_missing", "Job request settings are missing.");
+        return Settings.Operation == Operation
+            ? ValidationResult.Success()
+            : ValidationResult.Failure("operation.settings_mismatch",
+                $"Request operation {Operation} does not match its settings operation {Settings.Operation}.");
+    }
 }
 
+/// <summary>
+/// DOM-06: Operation and Status are REQUIRED fields in schema-1 history
+/// import documents. A document that omits either property must be rejected
+/// at the import boundary (see HistoryImportValidator) rather than
+/// deserializing to the CLR defaults ImageConvert/Pending, which are
+/// indistinguishable from honest values after deserialization.
+/// </summary>
 public sealed record HistoryEntry
 {
     public long Id { get; init; }
@@ -174,4 +315,75 @@ public sealed record HistoryEntry
     public string? PipelineName { get; init; }
     public int PipelineStep { get; init; }
     public int PipelineStepCount { get; init; }
+}
+
+
+/// <summary>
+/// DOM-06 import-boundary validation for <see cref="HistoryEntry"/>.
+/// <para>
+/// Field <b>presence</b> can only be judged on the raw JSON element, before
+/// deserialization collapses a missing Operation/Status onto the CLR enum
+/// defaults (ImageConvert/Pending). The infrastructure import boundary
+/// (HistoryRepository, owned by the infra slice) must call
+/// <see cref="GetMissingRequiredFields"/> on each entry's JsonElement
+/// while decoding the import document and reject entries with missing
+/// fields; it then keeps its existing checks (defined enums, unsafe paths,
+/// length caps), for which <see cref="ValidateEntry"/> covers the
+/// enum/id/title/date part on the already-deserialized entry.
+/// </para>
+/// </summary>
+public static class HistoryImportValidator
+{
+    /// <summary>JSON property names (case-insensitive) that every schema-1 import entry must carry.</summary>
+    public static IReadOnlyList<string> RequiredJsonFields { get; } = ["Operation", "Status"];
+
+    /// <summary>
+    /// Returns the required fields absent from <paramref name="entryJson"/>
+    /// (missing property, JSON null, or a non-object entry). An empty list
+    /// means all required fields are present; <paramref name="entryJson"/>
+    /// presence does not by itself prove the values are defined enums.
+    /// </summary>
+    public static IReadOnlyList<string> GetMissingRequiredFields(JsonElement entryJson)
+    {
+        if (entryJson.ValueKind != JsonValueKind.Object)
+            return [.. RequiredJsonFields];
+
+        var missing = new List<string>();
+        foreach (var field in RequiredJsonFields)
+        {
+            var present = false;
+            foreach (var property in entryJson.EnumerateObject())
+            {
+                if (string.Equals(property.Name, field, StringComparison.OrdinalIgnoreCase) &&
+                    property.Value.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+                {
+                    present = true;
+                    break;
+                }
+            }
+
+            if (!present) missing.Add(field);
+        }
+
+        return missing;
+    }
+
+    /// <summary>
+    /// Instance-level checks on a deserialized entry, mirroring the import
+    /// boundary's existing enum/id/title/date rules. Returns the first
+    /// error, or null when valid. Path-safety and length caps remain the
+    /// import boundary's responsibility. Note this cannot detect a field
+    /// that was absent in JSON (it already defaulted); use
+    /// <see cref="GetMissingRequiredFields"/> pre-deserialization for that.
+    /// </summary>
+    public static string? ValidateEntry(HistoryEntry? entry)
+    {
+        if (entry is null) return "Record is missing.";
+        if (entry.JobId == Guid.Empty || entry.ItemId == Guid.Empty) return "Record has an empty job or item id.";
+        if (string.IsNullOrWhiteSpace(entry.Title)) return "Record has no title.";
+        if (!Enum.IsDefined(entry.Operation)) return "Record has an invalid operation.";
+        if (!Enum.IsDefined(entry.Status)) return "Record has an invalid status.";
+        if (entry.CreatedAt == DateTimeOffset.MinValue) return "Record has no creation date.";
+        return null;
+    }
 }

@@ -35,8 +35,13 @@ public sealed record OcrModelDescriptor
     public string? Prompt { get; init; }
     public bool IsInferenceVerified { get; init; } = true;
     public int SortOrder { get; init; }
-    public long TotalSizeBytes => Detector.SizeBytes + Recognizer.SizeBytes +
-                                  (MainModel?.SizeBytes ?? 0) + (MmprojModel?.SizeBytes ?? 0);
+    // DOM-12: absent files (wrong-backend sentinel/empty file names) are
+    // skipped explicitly instead of silently contributing a zero.
+    public long TotalSizeBytes => SizeOf(Detector) + SizeOf(Recognizer) +
+                                  SizeOf(MainModel) + SizeOf(MmprojModel);
+
+    private static long SizeOf(OcrModelFile? file) =>
+        file is null || string.IsNullOrWhiteSpace(file.FileName) ? 0 : file.SizeBytes;
     public string DisplaySize => TotalSizeBytes >= 1024L * 1024 * 1024
         ? $"{TotalSizeBytes / 1024d / 1024 / 1024:0.0} GB"
         : $"{TotalSizeBytes / 1024d / 1024:0.0} MB";
@@ -50,11 +55,17 @@ public sealed record InstalledOcrModel
     public required DateTimeOffset InstalledAt { get; init; }
     public bool IsValid { get; init; }
     public string? ValidationError { get; init; }
-    public string DetectorPath => Path.Combine(DirectoryPath, Descriptor.DetectorFileName);
-    public string RecognizerPath => Path.Combine(DirectoryPath, Descriptor.RecognizerFileName);
-    public string DictionaryPath => Path.Combine(DirectoryPath, Descriptor.DictionaryFileName);
-    public string MainModelPath => Path.Combine(DirectoryPath, Descriptor.MainModel?.FileName ?? "");
-    public string MmprojPath => Path.Combine(DirectoryPath, Descriptor.MmprojModel?.FileName ?? "");
+    // DOM-12: wrong-backend paths are null (never the model directory, which
+    // Path.Combine(dir, "") would produce). Consumers must branch on
+    // Descriptor.Backend (or null-check) before using a path.
+    public string? DetectorPath => PathFor(Descriptor.DetectorFileName);
+    public string? RecognizerPath => PathFor(Descriptor.RecognizerFileName);
+    public string? DictionaryPath => PathFor(Descriptor.DictionaryFileName);
+    public string? MainModelPath => PathFor(Descriptor.MainModel?.FileName);
+    public string? MmprojPath => PathFor(Descriptor.MmprojModel?.FileName);
+
+    private string? PathFor(string? fileName) =>
+        string.IsNullOrWhiteSpace(fileName) ? null : Path.Combine(DirectoryPath, fileName);
 }
 
 public sealed record OcrModelDownloadProgress

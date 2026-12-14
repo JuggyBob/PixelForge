@@ -6,6 +6,10 @@ using PixelForge.Domain;
 
 namespace PixelForge.Engines.OCR;
 
+/// <summary>
+/// One recognized text line. <paramref name="Confidence"/> is the mean CTC
+/// softmax probability of the emitted tokens, in [0, 1] (see RecognizeBox).
+/// </summary>
 internal sealed record OcrTextLine(string Text, float Confidence, double X, double Y, double Width, double Height,
     int Column = 0)
 {
@@ -19,6 +23,13 @@ internal sealed record OcrPageResult(IReadOnlyList<OcrTextLine> Lines, int Width
 
 internal sealed class PpOcrV6Runner : IDisposable
 {
+    // Header limits, mirroring the 100MP/15360 conventions used by the image
+    // validator (JobValidator/VideoUpscalingEngine). Checked from the image
+    // header before any full decode so an oversize scan cannot force a
+    // multi-gigabyte allocation during recognition.
+    internal const int MaxImageDimension = 15360;
+    internal const long MaxImagePixels = 100_000_000;
+
     private readonly InferenceSession _detector;
     private readonly InferenceSession _recognizer;
     private readonly string[] _dictionary;
@@ -34,10 +45,39 @@ internal sealed class PpOcrV6Runner : IDisposable
     public PpOcrV6Runner(string detectorPath, string recognizerPath, string dictionaryPath,
         ExecutionProviderKind requestedProvider)
     {
-        var (detectorProvider, detector) = CreateSession(detectorPath, requestedProvider);
-        var (recognizerProvider, recognizer) = CreateSession(recognizerPath, requestedProvider);
-        _detector = detector;
-        _recognizer = recognizer;
+        // OCR-03: every construction step that can throw (second session
+        // creation, input-name lookups, dictionary load, class-count
+        // validation) runs inside the try, and whichever sessions were
+        // created are disposed in the catch - previously a recognizer
+        // failure leaked the detector session (native handles + model
+        // file lock) on every retry.
+        InferenceSession? detector = null;
+        InferenceSession? recognizer = null;
+        ExecutionProviderKind detectorProvider;
+        ExecutionProviderKind recognizerProvider;
+        string detectorInput;
+        string recognizerInput;
+        string[] dictionary;
+        try
+        {
+            (detectorProvider, detector) = CreateSession(detectorPath, requestedProvider);
+            (recognizerProvider, recognizer) = CreateSession(recognizerPath, requestedProvider);
+            detectorInput = detector.InputMetadata.Keys.First();
+            recognizerInput = recognizer.InputMetadata.Keys.First();
+            dictionary = LoadDictionary(dictionaryPath);
+            var outputDimensions = recognizer.OutputMetadata[recognizer.OutputMetadata.Keys.First()].Dimensions;
+            if (outputDimensions.Length > 0 && outputDimensions[^1] > 0)
+                ValidateClassCount(outputDimensions[^1], dictionary.Length);
+        }
+        catch
+        {
+            detector?.Dispose();
+            recognizer?.Dispose();
+            throw;
+        }
+
+        _detector = detector!;
+        _recognizer = recognizer!;
         _detectorProvider = detectorProvider;
         _recognizerProvider = recognizerProvider;
         _actualProvider = detectorProvider == ExecutionProviderKind.DirectML &&
@@ -46,9 +86,39 @@ internal sealed class PpOcrV6Runner : IDisposable
             : detectorProvider == ExecutionProviderKind.Cpu && recognizerProvider == ExecutionProviderKind.Cpu
                 ? ExecutionProviderKind.Cpu
                 : ExecutionProviderKind.Auto;
-        _detectorInput = detector.InputMetadata.Keys.First();
-        _recognizerInput = recognizer.InputMetadata.Keys.First();
-        _dictionary = LoadDictionary(dictionaryPath);
+        _detectorInput = detectorInput;
+        _recognizerInput = recognizerInput;
+        _dictionary = dictionary;
+    }
+
+    // The dictionary is built as [blank, ...file lines..., " "], so a correctly
+    // paired recognizer must emit exactly _dictionary.Length classes (verified
+    // against the bundled tiny model: 6906 outputs = blank + 6904 lines +
+    // space). Any other count means a mismatched model/dictionary pair; fail
+    // loudly instead of silently dropping or shifting characters.
+    private void ValidateClassCount(int classes) => ValidateClassCount(classes, _dictionary.Length);
+
+    internal static void ValidateClassCount(int classes, int dictionaryLength)
+    {
+        if (classes == dictionaryLength) return;
+        throw new InvalidOperationException(
+            $"The OCR dictionary does not match the recognizer model: the dictionary provides {dictionaryLength} classes " +
+            $"(blank + {dictionaryLength - 2} characters + space) but the model outputs {classes} classes. " +
+            "Reinstall the OCR model so its dictionary matches the recognizer.");
+    }
+
+    // OCR-06: an out-of-range class index is a hard model/dictionary
+    // mismatch, never a silently dropped character.
+    internal static string ClassAt(string[] dictionary, int index)
+    {
+        if ((uint)index >= (uint)dictionary.Length)
+        {
+            throw new InvalidOperationException(
+                $"The OCR recognizer produced class index {index} outside the dictionary ({dictionary.Length} classes). " +
+                "Reinstall the OCR model so its dictionary matches the recognizer.");
+        }
+
+        return dictionary[index];
     }
 
     public ExecutionProviderKind ActualProvider => _actualProvider;
@@ -62,8 +132,17 @@ internal sealed class PpOcrV6Runner : IDisposable
     public OcrPageResult Recognize(string imagePath, bool preprocess, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        ValidateImageHeader(imagePath);
         using var source = new MagickImage(imagePath);
         source.AutoOrient();
+        // OCR-01: the header guard fails open when the header ping cannot
+        // be read; bound the ACTUAL decode too so delegate-backed formats
+        // cannot allocate unbounded pixel buffers past the header check.
+        if (source.Width > MaxImageDimension || source.Height > MaxImageDimension ||
+            (long)source.Width * source.Height > MaxImagePixels)
+            throw new InvalidDataException(
+                "The image is too large for OCR (" + source.Width + "x" + source.Height + "). " +
+                "Resize it below " + MaxImageDimension + " px per side / " + (MaxImagePixels / 1_000_000) + " megapixels first.");
         source.ColorSpace = ColorSpace.sRGB;
         if (preprocess)
         {
@@ -102,6 +181,33 @@ internal sealed class PpOcrV6Runner : IDisposable
 
             return new OcrPageResult(OrderLines(lines), originalWidth, originalHeight);
         }
+    }
+
+    // Reads only the image header (MagickImageInfo ping) so oversize images
+    // are rejected before the full decode and pixel allocations in Recognize.
+    // If the header cannot be read, fall through: the decode then reports the
+    // real error. Accepted sizes keep the existing detector downscale.
+    private static void ValidateImageHeader(string imagePath)
+    {
+        uint width;
+        uint height;
+        try
+        {
+            var info = new MagickImageInfo(imagePath);
+            width = info.Width;
+            height = info.Height;
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        if (width == 0 || height == 0) return;
+        if (width > MaxImageDimension || height > MaxImageDimension ||
+            (long)width * height > MaxImagePixels)
+            throw new InvalidDataException(
+                $"The image is too large for OCR ({width}x{height}). " +
+                $"Resize it below {MaxImageDimension} px per side / {MaxImagePixels / 1_000_000} megapixels first.");
     }
 
     private (MagickImage Image, double ScaleX, double ScaleY) PrepareDetectorImage(MagickImage source)
@@ -272,9 +378,16 @@ internal sealed class PpOcrV6Runner : IDisposable
         var dims = logits.Dimensions.ToArray();
         var timesteps = dims[^2];
         var classes = dims[^1];
+        // OCR-06: re-validate on EVERY box against the real tensor shape.
+        // Output metadata may carry a dynamic class count on some exports,
+        // and a later box growing past the dictionary must fail loudly
+        // instead of silently dropping characters (the old first-tensor
+        // _classesValidated flag also raced between concurrent pages).
+        ValidateClassCount(classes);
+
         var builder = new System.Text.StringBuilder();
-        var score = 0f;
-        var count = 0;
+        var probabilitySum = 0.0;
+        var emittedCount = 0;
         var previous = -1;
         for (var t = 0; t < timesteps; t++)
         {
@@ -297,12 +410,25 @@ internal sealed class PpOcrV6Runner : IDisposable
 
             if (best == previous) continue;
             previous = best;
-            if (best < _dictionary.Length) builder.Append(_dictionary[best]);
-            score += bestScore;
-            count++;
+            builder.Append(ClassAt(_dictionary, best));
+
+            // Confidence is the softmax probability of the emitted token at
+            // this timestep: exp(bestLogit) / sum(exp(logits)) over ALL
+            // classes (blank included, as in CTC posteriors), computed
+            // stably relative to the max logit (bestScore) so the best
+            // class contributes exp(0) = 1. The line confidence is the mean
+            // of these probabilities over emitted (post-collapse) tokens
+            // only, so it is a true probability in [0, 1] and the 0.55
+            // review threshold in OcrEngine is meaningful. Only the running
+            // sum for emitted tokens is retained, keeping memory O(1) per box.
+            var denominator = 0.0;
+            for (var c = 0; c < classes; c++)
+                denominator += Math.Exp(logits[0, t, c] - bestScore);
+            probabilitySum += denominator > 0 ? 1.0 / denominator : 0;
+            emittedCount++;
         }
 
-        confidence = count == 0 ? 0 : score / count;
+        confidence = emittedCount == 0 ? 0 : (float)(probabilitySum / emittedCount);
         return builder.ToString();
     }
 

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -30,7 +31,7 @@ public interface IThemeService
     event EventHandler? ThemeApplied;
 }
 
-public sealed class ThemeService : IThemeService
+public sealed class ThemeService : IThemeService, IDisposable
 {
     private const string DefaultFont = "Segoe UI Variable Text";
     private const string DefaultMonoFont = "JetBrains Mono";
@@ -38,15 +39,123 @@ public sealed class ThemeService : IThemeService
     private readonly IAppLogger _logger;
     private readonly UISettings _uiSettings = new();
     private readonly List<(Window Window, FrameworkElement Root)> _targets = [];
+    // PRE-13: hash set keyed by target identity (see comparer below) so
+    // Track/IsScaled are O(1) instead of scanning the whole tracked list
+    // for every element during a typography walk.
+    private readonly HashSet<WeakReference<DependencyObject>> _scaledTypographyElements =
+        new(TypographyWeakReferenceComparer.Instance);
     private readonly ConditionalWeakTable<DependencyObject, BaseTypography> _baseTypography = new();
     private readonly List<string> _fonts;
     private AppSettings? _settings;
     private string _lastVisualSignature = "";
+    private DispatcherQueue? _dispatcherQueue;
+    private double _lastAppliedFontScale = 1.0;
+    private string _pendingTypographyFontSource = "";
+    private string _pendingTypographyMonoFontSource = "";
+    private bool _hasAppliedTypography;
+    private bool _disposed;
 
     public ThemeService(IAppLogger logger)
     {
         _logger = logger;
         _fonts = EnumerateFonts();
+        try
+        {
+            _uiSettings.ColorValuesChanged += OnColorValuesChanged;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("System theme change notifications unavailable: {Message}", ex.Message);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            _uiSettings.ColorValuesChanged -= OnColorValuesChanged;
+        }
+        catch
+        {
+            // UISettings may already be torn down during shutdown.
+        }
+    }
+
+    private void OnColorValuesChanged(UISettings sender, object args)
+    {
+        if (_disposed) return;
+        var settings = _settings;
+        if (settings is null || settings.General.Theme != ThemeMode.System) return;
+        var resolved = ResolveTheme(ThemeMode.System);
+        if (EffectiveTheme != ElementTheme.Default && resolved == EffectiveTheme)
+        {
+            // PRE-12 (residual): the event can fire before GetColorValue
+            // flips, so "no change yet" may be a stale read - recheck
+            // shortly afterwards instead of dropping the toggle entirely.
+            ScheduleSystemThemeRecheck();
+            return;
+        }
+
+        var dispatcher = _dispatcherQueue ?? TryGetCurrentThreadDispatcher();
+        if (dispatcher is null)
+        {
+            _logger.LogWarning("System theme changed but no UI dispatcher is available to reapply it.");
+            return;
+        }
+
+        // UISettings notifications are not guaranteed to arrive on the UI
+        // thread, while Apply() touches XAML resources and window state.
+        if (dispatcher.HasThreadAccess)
+            ReapplyForSystemThemeChange();
+        else
+            dispatcher.TryEnqueue(ReapplyForSystemThemeChange);
+    }
+
+    private int _systemThemeRecheckQueued;
+
+    private void ScheduleSystemThemeRecheck()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _systemThemeRecheckQueued, 1) == 1) return;
+        var dispatcher = _dispatcherQueue ?? TryGetCurrentThreadDispatcher();
+        _ = RecheckSystemThemeAfterDelayAsync(dispatcher);
+    }
+
+    private async Task RecheckSystemThemeAfterDelayAsync(DispatcherQueue? dispatcher)
+    {
+        try { await Task.Delay(250); } catch { }
+        System.Threading.Interlocked.Exchange(ref _systemThemeRecheckQueued, 0);
+        if (_disposed || dispatcher is null) return;
+        if (dispatcher.HasThreadAccess)
+            ReapplyForSystemThemeChange();
+        else
+            dispatcher.TryEnqueue(ReapplyForSystemThemeChange);
+    }
+
+    private void ReapplyForSystemThemeChange()
+    {
+        if (_disposed) return;
+        var settings = _settings;
+        if (settings is null || settings.General.Theme != ThemeMode.System) return;
+        var resolved = ResolveTheme(ThemeMode.System);
+        if (EffectiveTheme != ElementTheme.Default && resolved == EffectiveTheme) return;
+        // Apply() deduplicates by a signature containing the requested mode
+        // rather than the resolved system theme, so force a fresh pass.
+        _lastVisualSignature = "";
+        Apply(settings);
+    }
+
+    private static DispatcherQueue? TryGetCurrentThreadDispatcher()
+    {
+        try
+        {
+            return DispatcherQueue.GetForCurrentThread();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public ThemeMode CurrentTheme => _settings?.General.Theme ?? ThemeMode.System;
@@ -57,6 +166,7 @@ public sealed class ThemeService : IThemeService
 
     public void Attach(Window window, FrameworkElement root)
     {
+        _dispatcherQueue ??= window.DispatcherQueue;
         if (_targets.All(t => t.Window != window)) _targets.Add((window, root));
         if (_settings is not null)
         {
@@ -75,6 +185,7 @@ public sealed class ThemeService : IThemeService
         var signature = $"{settings.General.Theme}|{settings.General.AccentColorHex}|{settings.General.FontFamily}|{settings.General.MonoFontFamily}|{settings.General.FontScale:0.###}";
         var visualChanged = !string.Equals(signature, _lastVisualSignature, StringComparison.Ordinal);
         _settings = settings;
+        _dispatcherQueue ??= TryGetCurrentThreadDispatcher();
         if (!visualChanged && _targets.Count > 0) return;
         _lastVisualSignature = signature;
         var theme = ResolveTheme(settings.General.Theme);
@@ -247,17 +358,130 @@ public sealed class ThemeService : IThemeService
 
     private void ApplyTypography(FrameworkElement root, string fontName, string monoName, double scale)
     {
-        // The default typography is already provided by the app resources and
-        // implicit styles. Walking every element on each navigation only causes
-        // redundant property changes and layout invalidation.
-        if (scale is >= 0.999 and <= 1.001 &&
+        var isDefault = scale is >= 0.999 and <= 1.001 &&
             string.Equals(fontName, DefaultFont, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(monoName, DefaultMonoFont, StringComparison.OrdinalIgnoreCase))
+            string.Equals(monoName, DefaultMonoFont, StringComparison.OrdinalIgnoreCase);
+        if (isDefault)
+        {
+            // The default typography is already provided by the app resources
+            // and implicit styles, but elements scaled by an earlier
+            // non-default pass still carry local overrides. Restore their
+            // captured baselines once; after that this stays a fast no-op so
+            // navigation does not walk the tree on every page show.
+            if (_hasAppliedTypography) RestoreScaledTypography();
+            _lastAppliedFontScale = 1.0;
+            _hasAppliedTypography = true;
             return;
+        }
 
         var font = ResolveFontFamily(fontName);
         var mono = ResolveFontFamily(monoName);
-        ApplyTypographyRecursive(root, font, mono, scale);
+        _pendingTypographyFontSource = font.Source;
+        _pendingTypographyMonoFontSource = mono.Source;
+        try
+        {
+            ApplyTypographyRecursive(root, font, mono, scale);
+        }
+        finally
+        {
+            _pendingTypographyFontSource = "";
+            _pendingTypographyMonoFontSource = "";
+        }
+        _lastAppliedFontScale = scale;
+        _hasAppliedTypography = true;
+    }
+
+    private void RestoreScaledTypography()
+    {
+        if (_scaledTypographyElements.Count == 0) return;
+        var tracked = _scaledTypographyElements.ToList();
+        _scaledTypographyElements.Clear();
+        foreach (var reference in tracked)
+        {
+            if (!reference.TryGetTarget(out var node) || node is null) continue;
+            RestoreTypographyElement(node);
+        }
+    }
+
+    private void RestoreTypographyElement(DependencyObject node)
+    {
+        if (!_baseTypography.TryGetValue(node, out var state) || state.IsIcon) return;
+        try
+        {
+            switch (node)
+            {
+                case TextBlock textBlock:
+                    if (state.FontFamily is not null)
+                    {
+                        if (!string.Equals(textBlock.FontFamily?.Source, state.FontFamily.Source, StringComparison.OrdinalIgnoreCase))
+                            textBlock.FontFamily = state.FontFamily;
+                    }
+                    else
+                    {
+                        textBlock.ClearValue(TextBlock.FontFamilyProperty);
+                    }
+                    if (Math.Abs(textBlock.FontSize - state.FontSize) > 0.01)
+                        textBlock.FontSize = state.FontSize;
+                    break;
+                case RichTextBlock rich:
+                    if (state.FontFamily is not null)
+                    {
+                        if (!string.Equals(rich.FontFamily?.Source, state.FontFamily.Source, StringComparison.OrdinalIgnoreCase))
+                            rich.FontFamily = state.FontFamily;
+                    }
+                    else
+                    {
+                        rich.ClearValue(RichTextBlock.FontFamilyProperty);
+                    }
+                    if (Math.Abs(rich.FontSize - state.FontSize) > 0.01)
+                        rich.FontSize = state.FontSize;
+                    break;
+                case Control control:
+                    if (state.FontFamily is not null)
+                    {
+                        if (!string.Equals(control.FontFamily?.Source, state.FontFamily.Source, StringComparison.OrdinalIgnoreCase))
+                            control.FontFamily = state.FontFamily;
+                    }
+                    else
+                    {
+                        control.ClearValue(Control.FontFamilyProperty);
+                    }
+                    break;
+            }
+        }
+        catch
+        {
+            // Typography restore should never break layout.
+        }
+    }
+
+    private void TrackScaledTypographyElement(DependencyObject node)
+    {
+        _scaledTypographyElements.Add(new WeakReference<DependencyObject>(node));
+        // Dead targets change hash bucket when they die; prune only when
+        // the set grows large so the common path stays O(1).
+        if (_scaledTypographyElements.Count > 4096)
+            _scaledTypographyElements.RemoveWhere(r => !r.TryGetTarget(out _));
+    }
+
+    private bool IsScaledTypographyElement(DependencyObject node) =>
+        _scaledTypographyElements.Contains(new WeakReference<DependencyObject>(node));
+
+    private sealed class TypographyWeakReferenceComparer : IEqualityComparer<WeakReference<DependencyObject>>
+    {
+        public static TypographyWeakReferenceComparer Instance { get; } = new();
+
+        public bool Equals(WeakReference<DependencyObject>? x, WeakReference<DependencyObject>? y)
+        {
+            if (ReferenceEquals(x, y)) return true;
+            if (x is null || y is null) return false;
+            return x.TryGetTarget(out var a) && y.TryGetTarget(out var b) && ReferenceEquals(a, b);
+        }
+
+        public int GetHashCode(WeakReference<DependencyObject> obj) =>
+            obj.TryGetTarget(out var target) && target is not null
+                ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(target)
+                : 0;
     }
 
     private void ApplyTypographyRecursive(DependencyObject node, FontFamily font, FontFamily mono, double scale)
@@ -275,21 +499,37 @@ public sealed class ThemeService : IThemeService
                     if (state.IsIcon) break;
                     var useMono = string.Equals(textBlock.Tag as string, "Mono", StringComparison.OrdinalIgnoreCase);
                     var target = useMono ? mono : font;
+                    var changed = false;
                     if (!string.Equals(textBlock.FontFamily.Source, target.Source, StringComparison.OrdinalIgnoreCase))
+                    {
                         textBlock.FontFamily = target;
+                        changed = true;
+                    }
                     var size = Math.Clamp(state.FontSize * scale, 9, 72);
                     if (Math.Abs(textBlock.FontSize - size) > 0.01)
+                    {
                         textBlock.FontSize = size;
+                        changed = true;
+                    }
+                    if (changed) TrackScaledTypographyElement(textBlock);
                     break;
                 }
                 case RichTextBlock rich:
                 {
                     var state = GetState(rich);
+                    var richChanged = false;
                     if (!string.Equals(rich.FontFamily.Source, font.Source, StringComparison.OrdinalIgnoreCase))
+                    {
                         rich.FontFamily = font;
+                        richChanged = true;
+                    }
                     var size = Math.Clamp(state.FontSize * scale, 9, 72);
                     if (Math.Abs(rich.FontSize - size) > 0.01)
+                    {
                         rich.FontSize = size;
+                        richChanged = true;
+                    }
+                    if (richChanged) TrackScaledTypographyElement(rich);
                     break;
                 }
                 case Control control:
@@ -299,7 +539,10 @@ public sealed class ThemeService : IThemeService
                     var useMono = string.Equals(control.Tag as string, "Mono", StringComparison.OrdinalIgnoreCase);
                     var target = useMono ? mono : font;
                     if (!string.Equals(control.FontFamily.Source, target.Source, StringComparison.OrdinalIgnoreCase))
+                    {
                         control.FontFamily = target;
+                        TrackScaledTypographyElement(control);
+                    }
                     // Font size is applied to the text elements themselves. Scaling the
                     // control too would compound with the inherited size inside templates.
                     break;
@@ -336,10 +579,35 @@ public sealed class ThemeService : IThemeService
             _ => 14.0
         };
         var source = fontFamily?.Source ?? "";
-        state = new BaseTypography(size <= 0 ? 14 : size,
+        var baselineSize = size <= 0 ? 14 : size;
+        var baselineFontFamily = fontFamily;
+        if (IsScaledTypographyElement(node))
+        {
+            // Defensive guard: an element we already scaled must never have
+            // its baseline overwritten with the scaled value. Existing
+            // baselines return above, so this only covers an element that
+            // somehow became scaled without a cached baseline; derive the
+            // unscaled size from the last applied scale instead.
+            if (_lastAppliedFontScale is > 0.001 and not (>= 0.999 and <= 1.001))
+                baselineSize /= _lastAppliedFontScale;
+            baselineFontFamily = null;
+        }
+        else if (!string.IsNullOrEmpty(_pendingTypographyFontSource) &&
+                 (string.Equals(source, _pendingTypographyFontSource, StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(source, _pendingTypographyMonoFontSource, StringComparison.OrdinalIgnoreCase)))
+        {
+            // First seen during a non-default pass with a font inherited
+            // from the already-updated app resources: capturing it as the
+            // baseline would pin the custom font. Record no explicit
+            // baseline instead so restore clears the override and inherits
+            // the (again default) resource font.
+            baselineFontFamily = null;
+        }
+        state = new BaseTypography(baselineSize,
             source.Contains("Segoe Fluent Icons", StringComparison.OrdinalIgnoreCase) ||
             source.Contains("Segoe MDL2 Assets", StringComparison.OrdinalIgnoreCase) ||
-            source.Contains("Symbol", StringComparison.OrdinalIgnoreCase));
+            source.Contains("Symbol", StringComparison.OrdinalIgnoreCase),
+            baselineFontFamily);
         _baseTypography.Add(node, state);
         return state;
     }
@@ -436,7 +704,7 @@ public sealed class ThemeService : IThemeService
             .ToList();
     }
 
-    private sealed record BaseTypography(double FontSize, bool IsIcon);
+    private sealed record BaseTypography(double FontSize, bool IsIcon, FontFamily? FontFamily);
 }
 
 internal sealed record AccentPalette(Color Primary, Color Button, Color ButtonHover, Color ButtonPressed,

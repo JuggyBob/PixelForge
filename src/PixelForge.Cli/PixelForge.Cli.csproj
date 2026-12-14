@@ -12,5 +12,6 @@
   <ItemGroup>
     <ProjectReference Include="..\PixelForge.Composition\PixelForge.Composition.csproj" />
     <ProjectReference Include="..\PixelForge.Domain\PixelForge.Domain.csproj" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" />
   </ItemGroup>
 </Project>

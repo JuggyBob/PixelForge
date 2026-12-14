@@ -1,3 +1,5 @@
+using PixelForge.Domain.Capabilities;
+
 namespace PixelForge.Domain.Models;
 
 public static class FormatIds
@@ -14,6 +16,31 @@ public abstract class OperationSettings
     public CollisionPolicy CollisionPolicy { get; set; } = CollisionPolicy.UniqueName;
     public string FileNameSuffix { get; set; } = "";
     public bool PreserveMetadata { get; set; } = true;
+    /// <summary>Hide generated output files (honored centrally by JobService
+    /// for every operation, plus the SD engine). Moved to the base class so
+    /// every workspace can offer the same quick checkbox.</summary>
+    public bool HideOutputFiles { get; set; }
+    /// <summary>Write each item's output beside its own input file instead of
+    /// in <see cref="OutputDirectory"/>. Honored centrally by JobService
+    /// (per-item, batch-safe); generation placeholders (*.gen.txt /
+    /// gen-inputs) are exempt and fall back to OutputDirectory. On the base
+    /// class like HideOutputFiles so every workspace (and MemberwiseClone-
+    /// based Clone) carries it automatically.</summary>
+    public bool UseInputFolderAsOutput { get; set; }
+
+    /// <summary>
+    /// Canonical stream-copy sentinel check (<see cref="FormatIds.Copy"/>).
+    /// Case-insensitive and null-safe; no trimming is performed.
+    /// </summary>
+    public static bool IsStreamCopy(string? value) =>
+        string.Equals(value, FormatIds.Copy, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Canonical no-audio sentinel check (<see cref="FormatIds.None"/>).
+    /// Case-insensitive and null-safe; no trimming is performed.
+    /// </summary>
+    public static bool IsNoAudio(string? value) =>
+        string.Equals(value, FormatIds.None, StringComparison.OrdinalIgnoreCase);
 
     public abstract OperationSettings Clone();
 }
@@ -87,9 +114,9 @@ public sealed class VideoConversionSettings : OperationSettings
     public bool FastStart { get; set; } = true;
     public int AudioChannels { get; set; }
     public int AudioSampleRate { get; set; }
-    public bool VideoStreamCopy => VideoCodecId == FormatIds.Copy;
-    public bool AudioStreamCopy => AudioCodecId == FormatIds.Copy;
-    public bool NoAudio => AudioCodecId == FormatIds.None;
+    public bool VideoStreamCopy => OperationSettings.IsStreamCopy(VideoCodecId);
+    public bool AudioStreamCopy => OperationSettings.IsStreamCopy(AudioCodecId);
+    public bool NoAudio => OperationSettings.IsNoAudio(AudioCodecId);
 
     public override OperationSettings Clone() => (VideoConversionSettings)MemberwiseClone();
 }
@@ -130,11 +157,11 @@ public sealed class VideoUpscaleSettings : OperationSettings
     public int AudioBitrateKbps { get; set; } = 192;
 
     public bool EnableSuperResolution { get; set; } = true;
-    public string ImageModelId { get; set; } = "realesrgan-x4plus";
+    public string ImageModelId { get; set; } = ModelCatalog.RealEsrganX4Plus.Id;
     public int ScaleFactor { get; set; } = 4;
 
     public bool EnableInterpolation { get; set; }
-    public string InterpolationModelId { get; set; } = "rife-4.25-lite";
+    public string InterpolationModelId { get; set; } = ModelCatalog.Rife425Lite.Id;
     public int FrameRateMultiplier { get; set; } = 2;
 
     public ExecutionProviderKind ExecutionProvider { get; set; } = ExecutionProviderKind.Auto;
@@ -153,7 +180,7 @@ public sealed class OcrSettings : OperationSettings
 {
     public override OperationKind Operation => OperationKind.OcrDocument;
 
-    public string OcrModelId { get; set; } = "ppocrv6-small";
+    public string OcrModelId { get; set; } = OcrModelCatalog.Small.Id;
     public bool GeneratePdf { get; set; }
     public string DocumentName { get; set; } = "ScannedDocument_OCR";
     public bool Preprocess { get; set; } = true;
@@ -165,5 +192,55 @@ public sealed class OcrSettings : OperationSettings
     public ExecutionProviderKind ExecutionProvider { get; set; } = ExecutionProviderKind.Auto;
     public IReadOnlyList<string> PagePaths { get; set; } = [];
 
-    public override OperationSettings Clone() => (OcrSettings)MemberwiseClone();
+    public override OperationSettings Clone()
+    {
+        var clone = (OcrSettings)MemberwiseClone();
+        if (PagePaths is null)
+            clone.PagePaths = [];
+        else
+            clone.PagePaths = new List<string>(PagePaths);
+        return clone;
+    }
+}
+
+public sealed class ImageGenerationSettings : OperationSettings
+{
+    public override OperationKind Operation => OperationKind.GenerateImage;
+
+    public string Prompt { get; set; } = "";
+    public string NegativePrompt { get; set; } = "";
+    public string ModelId { get; set; } = "";
+    public GenerationMode Mode { get; set; } = GenerationMode.Create;
+    public int Width { get; set; } = 1024;
+    public int Height { get; set; } = 1024;
+    public int Steps { get; set; } = 20;
+    public double Guidance { get; set; } = 7.0;
+    public int BatchCount { get; set; } = 1;
+    /// <summary>CAI-05: number of generation runs requested in one operation
+    /// (additive persisted field; default 1 = a single run, matching legacy
+    /// payloads that predate the field).</summary>
+    public int Runs { get; set; } = 1;
+    /// <summary>Seed value; -1 means random.</summary>
+    public long Seed { get; set; } = -1;
+    public string Sampler { get; set; } = "";
+    public string Scheduler { get; set; } = "";
+    public double Strength { get; set; } = 0.75;
+    public string MaskPath { get; set; } = "";
+    public IReadOnlyList<string> ReferenceImagePaths { get; set; } = [];
+    public int ExtendLeft { get; set; }
+    public int ExtendRight { get; set; }
+    public int ExtendTop { get; set; }
+    public int ExtendBottom { get; set; }
+    public string OutputFormatId { get; set; } = "png";
+    public ExecutionProviderKind ExecutionProvider { get; set; } = ExecutionProviderKind.Auto;
+
+    public override OperationSettings Clone()
+    {
+        var clone = (ImageGenerationSettings)MemberwiseClone();
+        if (ReferenceImagePaths is null)
+            clone.ReferenceImagePaths = [];
+        else
+            clone.ReferenceImagePaths = new List<string>(ReferenceImagePaths);
+        return clone;
+    }
 }

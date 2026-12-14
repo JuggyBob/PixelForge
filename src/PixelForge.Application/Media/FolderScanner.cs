@@ -39,20 +39,19 @@ public sealed class FolderScanner : IFolderScanner
 
         var excludeDirectory = NormalizeDirectory(request.ExcludeDirectory);
         var root = Path.GetFullPath(request.FolderPath);
-        if (excludeDirectory is not null && string.Equals(root, excludeDirectory, StringComparison.OrdinalIgnoreCase))
-        {
-            return new FolderScanResult
-            {
-                RootPath = root,
-                Recursive = request.Recursive,
-                TargetCategory = request.TargetCategory,
-                Warning = "The selected folder is the output folder. Choose a different input folder to avoid converting generated files.",
-                Duration = stopwatch.Elapsed
-            };
-        }
+        // Exclusion only applies when the output directory is a strict
+        // subdirectory of the scan root (skip generated outputs there).
+        // When the user explicitly picks the output folder itself as the
+        // input root, scan it normally (recursively when requested)
+        // instead of returning nothing.
+        if (excludeDirectory is not null &&
+            (string.Equals(root, excludeDirectory, StringComparison.OrdinalIgnoreCase) ||
+             !IsInsideDirectory(excludeDirectory, root)))
+            excludeDirectory = null;
 
         var files = new List<string>();
         var truncated = false;
+        string? scanError = null;
         try
         {
             var options = new EnumerationOptions
@@ -76,6 +75,10 @@ public sealed class FolderScanner : IFolderScanner
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            // APP-JOB-14: a stopped-early scan must say so; silently
+            // processing a partial file list looks complete to callers
+            // (including pipeline planning).
+            scanError = $"Scanning stopped early ({ex.Message}). Some files may be missing.";
             _logger.LogWarning(ex, "Folder scan stopped early for {Folder}", request.FolderPath);
         }
 
@@ -124,7 +127,9 @@ public sealed class FolderScanner : IFolderScanner
         await Task.WhenAll(tasks);
         stopwatch.Stop();
 
-        var warning = truncated ? $"Only the first {MaxFiles:N0} files were scanned." : null;
+        var warning = truncated
+            ? $"Only the first {MaxFiles:N0} files were scanned." + (scanError is null ? "" : $" {scanError}")
+            : scanError;
         var result = new FolderScanResult
         {
             RootPath = root,
@@ -167,7 +172,28 @@ public sealed class FolderScanner : IFolderScanner
             };
         }
 
-        var info = await _inspector.InspectAsync(path, null, cancellationToken);
+        MediaInfo info;
+        try
+        {
+            info = await _inspector.InspectAsync(path, null, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // APP-JOB-15: a file deleted/swapped mid-scan (or a throwing
+            // inspector) marks just this file unreadable instead of
+            // faulting the whole folder scan.
+            return new ScannedFile
+            {
+                Path = fileInfo.FullName,
+                RelativePath = relativePath,
+                RelativeDirectory = relativeDirectory,
+                SizeBytes = fileInfo.Exists ? fileInfo.Length : 0,
+                DetectedCategory = target,
+                IsSupported = engineExtensions.Contains(fileInfo.Extension),
+                IsValid = false,
+                Reason = $"The file could not be read ({ex.Message})."
+            };
+        }
         var supportedByEngine = engineExtensions.Contains(info.Extension) ||
                                 engineExtensions.Contains(fileInfo.Extension);
         if (!info.IsReadable)
@@ -238,7 +264,7 @@ public sealed class FolderScanner : IFolderScanner
         var supported = engineExtensions.Contains(actualExtension) || engineExtensions.Contains(fileInfo.Extension);
         var reason = !supported
             ? $"The detected format {actualExtension} is not supported by the installed {CategoryNoun(target)} engine."
-            : !string.Equals(actualExtension, fileInfo.Extension, StringComparison.OrdinalIgnoreCase)
+            : IsExtensionMismatch(info, fileInfo.Extension)
                 ? $"Extension does not match content; detected {actualExtension.TrimStart('.').ToUpperInvariant()}."
                 : null;
 
@@ -282,11 +308,36 @@ public sealed class FolderScanner : IFolderScanner
         ? extension
         : "." + extension;
 
+    // Detected extension vs filename extension, alias-aware: ".jpg" content
+    // in a ".jpeg" file (same FormatId) is not a mismatch, but WebP
+    // content in a ".jpg" file is.
+    private static bool IsExtensionMismatch(MediaInfo info, string fileExtension)
+    {
+        var actual = info.Extension;
+        if (string.IsNullOrWhiteSpace(actual) ||
+            string.Equals(actual, fileExtension, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var definition = FormatCatalog.FindById(info.FormatId) ?? ContentFormatCatalog.FindById(info.FormatId);
+        if (definition is null) return true;
+        static bool Belongs(FormatDefinition format, string extension) =>
+            string.Equals(format.Extension, extension, StringComparison.OrdinalIgnoreCase) ||
+            format.KnownExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
+        return !(Belongs(definition, actual) && Belongs(definition, fileExtension));
+    }
+
     private static string? NormalizeDirectory(string? directory)
     {
         if (string.IsNullOrWhiteSpace(directory)) return null;
         try { return Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)); }
         catch { return null; }
+    }
+
+    private static bool IsInsideDirectory(string directory, string root)
+    {
+        var relative = Path.GetRelativePath(root, directory);
+        return relative != "." &&
+               !relative.StartsWith("..", StringComparison.Ordinal) &&
+               !Path.IsPathFullyQualified(relative);
     }
 
     private static bool IsInside(string path, string directory)

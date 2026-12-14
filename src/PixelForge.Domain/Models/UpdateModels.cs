@@ -21,6 +21,7 @@ public sealed record UpdateReleaseInfo
     public IReadOnlyList<UpdateAssetInfo> Assets { get; init; } = [];
 }
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum UpdateCheckOutcome
 {
     UpToDate,

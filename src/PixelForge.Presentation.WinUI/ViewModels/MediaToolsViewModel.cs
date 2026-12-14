@@ -40,7 +40,12 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     private bool _loadingFormats;
     private bool _disposed;
 
-    public MediaToolsViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFilePickerService filePicker,
+    private bool _queueing;
+
+        [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _useInputFolder;
+
+public MediaToolsViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFilePickerService filePicker,
         IJobService jobs, IThumbnailService thumbnails, IDialogService dialogs, INotificationService notifications,
         ISettingsService settings, IAppPaths paths, INavigationService navigation, IAppLogger logger,
         IWaveformService waveform)
@@ -196,6 +201,18 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         foreach (var format in Formats) format.RefreshLocalization();
         UpdateSummary();
         if (_lastValidation is not null) SetValidation(_lastValidation);
+        // CAI-26: preview/waveform status strings are stored text, so
+        // recompute them in the new language instead of leaving English.
+        if (ShowPreview)
+        {
+            PreviewStatus = Category == MediaCategory.Image
+                ? Loc.T("Source image preview. Before/after comparison is available from History after processing.")
+                : Loc.T("Representative video frame preview. Use the thumbnail tool for a full-size frame.");
+        }
+        if (ShowWaveform)
+            WaveformStatus = Loc.F("Real waveform · {0}", FormatDuration(WaveformDuration));
+        else if (IsWaveformLoading)
+            WaveformStatus = Loc.T("Generating waveform from the source signal…");
     }
 
     private ValidationResult? _lastValidation;
@@ -214,7 +231,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _hasValidationErrors;
     [ObservableProperty] private bool _hasValidationWarnings;
     [ObservableProperty] private string _summary = "";
-    [ObservableProperty] private string _statusText = "Choose a tool and add files.";
+    [ObservableProperty] private string _statusText = Loc.T("Choose a tool and add files.");
     [ObservableProperty] private ImageSource? _waveformImage;
     [ObservableProperty] private bool _showWaveform;
     [ObservableProperty] private bool _isWaveformLoading;
@@ -324,7 +341,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     public bool HasFiles => Files.Count > 0;
     public bool HasIssues => Issues.Count > 0;
     public string FileCountText => LocalizationService.P("Count.File", Files.Count);
-    public bool CanQueue => HasFiles && !HasValidationErrors && SelectedFormat is not null;
+    public bool CanQueue => HasFiles && !HasValidationErrors && SelectedFormat is not null && !_queueing;
     public bool IsAudioCategory => Category == MediaCategory.Audio;
     public bool IsImageCategory => Category == MediaCategory.Image;
     public bool IsVideoCategory => Category == MediaCategory.Video;
@@ -360,9 +377,9 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     public bool ShowVideoSettings => IsVideoCategory;
     public string InputHint => Category switch
     {
-        MediaCategory.Image => "Image tools accept still images such as PNG, JPEG, WebP, TIFF and BMP.",
-        MediaCategory.Video => "Video tools require video files. Audio-only files are rejected.",
-        _ => "Audio tools accept audio files and can also read the audio track from a video."
+        MediaCategory.Image => Loc.T("Image tools accept still images such as PNG, JPEG, WebP, TIFF and BMP."),
+        MediaCategory.Video => Loc.T("Video tools require video files. Audio-only files are rejected."),
+        _ => Loc.T("Audio tools accept audio files and can also read the audio track from a video.")
     };
     public bool ShowAudioBitrate => IsAudioCategory;
     public bool ShowAudioChannelsRate => IsAudioChannels || IsAudioNormalize || IsAudioNoise || IsAudioSilence || IsAudioTrim || IsAudioExtract;
@@ -414,6 +431,9 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         ToolOptions = MediaToolCatalog.For(category);
         var tool = ToolOptions.FirstOrDefault(t => t.Id == SelectedTool?.Id) ?? ToolOptions[0];
         if (!ReferenceEquals(SelectedTool, tool)) SelectedTool = tool;
+        // ToolOptions was just replaced: the picker selection must be
+        // re-asserted even when the same tool instance carries over.
+        OnPropertyChanged(nameof(SelectedTool));
         LoadFormats();
         RaiseAllVisibility();
         RaiseChanged();
@@ -655,6 +675,10 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task AddToQueueAsync()
     {
+        if (_queueing) return;
+        _queueing = true;
+        try
+        {
         if (!HasFiles)
         {
             await _dialogs.ShowMessageAsync("No files to process", "Add at least one file to this tool.");
@@ -710,6 +734,12 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             IsLoading = false;
             RaiseChanged();
         }
+        }
+        finally
+        {
+            _queueing = false;
+            RaiseChanged();
+        }
     }
 
     public JobRequest BuildJobRequest()
@@ -743,7 +773,14 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     {
         if (Category == MediaCategory.Audio)
         {
-            var tool = Enum.Parse<AudioToolOperation>(SelectedTool.Id);
+            // DOM-07 (consumer arm): domain catalog has no typed TryMap yet,
+            // so parse explicitly and log loudly instead of throwing or
+            // silently defaulting.
+            if (!Enum.TryParse<AudioToolOperation>(SelectedTool.Id, ignoreCase: false, out var tool))
+            {
+                _logger.LogWarning("Unknown audio media tool '{ToolId}'; falling back to NormalizeLoudness", SelectedTool.Id);
+                tool = AudioToolOperation.NormalizeLoudness;
+            }
             var audio = new AudioToolSettings
             {
                 Tool = tool,
@@ -787,10 +824,13 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             var tool = SelectedTool.Id switch
             {
                 "Optimize" => ImageToolOperation.Optimize,
+                "BatchEdit" => ImageToolOperation.BatchEdit,
                 "RemoveBackground" => ImageToolOperation.RemoveBackground,
                 "ImageMetadata" => ImageToolOperation.EditMetadata,
                 _ => ImageToolOperation.BatchEdit
             };
+            if (SelectedTool.Id is not ("Optimize" or "BatchEdit" or "RemoveBackground" or "ImageMetadata"))
+                _logger.LogWarning("Unknown image media tool '{ToolId}'; falling back to BatchEdit", SelectedTool.Id);
             var image = new ImageToolSettings
             {
                 Tool = tool,
@@ -851,8 +891,11 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             "Subtitles" => VideoToolOperation.Subtitles,
             "VideoMetadata" => VideoToolOperation.EditMetadata,
             "HdrToSdr" => VideoToolOperation.HdrToSdr,
+            "ResizeFrameRate" => VideoToolOperation.ResizeFrameRate,
             _ => VideoToolOperation.ResizeFrameRate
         };
+        if (SelectedTool.Id is not ("Compress" or "VideoTrim" or "VideoMerge" or "Stabilize" or "Thumbnail" or "Gif" or "ExtractAudio" or "ReplaceAudio" or "Subtitles" or "VideoMetadata" or "HdrToSdr" or "ResizeFrameRate"))
+            _logger.LogWarning("Unknown video media tool '{ToolId}'; falling back to ResizeFrameRate", SelectedTool.Id);
         var video = new VideoToolSettings
         {
             Tool = videoTool,
@@ -906,6 +949,8 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
     private void Common(OperationSettings settings)
     {
         settings.OutputDirectory = OutputDirectory;
+        settings.HideOutputFiles = HideGeneratedFiles;
+        settings.UseInputFolderAsOutput = UseInputFolder;
         settings.CollisionPolicy = SelectedCollision?.Policy ?? CollisionPolicy.UniqueName;
         settings.FileNameSuffix = FileNameSuffix;
         settings.PreserveMetadata = PreserveMetadata;
@@ -1021,7 +1066,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             {
                 ShowPreview = false;
-                PreviewStatus = "Preview unavailable for this file.";
+                PreviewStatus = Loc.T("Preview unavailable for this file.");
                 return;
             }
 
@@ -1030,8 +1075,8 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
                 PreviewImage = new BitmapImage { UriSource = new Uri(path) };
                 ShowPreview = true;
                 PreviewStatus = Category == MediaCategory.Image
-                    ? "Source image preview. Before/after comparison is available from History after processing."
-                    : "Representative video frame preview. Use the thumbnail tool for a full-size frame.";
+                    ? Loc.T("Source image preview. Before/after comparison is available from History after processing.")
+                    : Loc.T("Representative video frame preview. Use the thumbnail tool for a full-size frame.");
             }
 
             if (_dispatcher.HasThreadAccess) Apply();
@@ -1063,7 +1108,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         var file = Files[0];
         WaveformDuration = file.Info.DurationSeconds ?? 0;
         IsWaveformLoading = true;
-        WaveformStatus = "Generating waveform from the source signal…";
+        WaveformStatus = Loc.T("Generating waveform from the source signal…");
         try
         {
             var path = await _waveform.GenerateAsync(file.FilePath, token);
@@ -1072,7 +1117,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             {
                 ShowWaveform = false;
                 WaveformImage = null;
-                WaveformStatus = "No audio waveform could be generated for this file.";
+                WaveformStatus = Loc.T("No audio waveform could be generated for this file.");
                 return;
             }
 
@@ -1080,7 +1125,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
             {
                 WaveformImage = new BitmapImage { UriSource = new Uri(path) };
                 ShowWaveform = true;
-                WaveformStatus = $"Real waveform · {FormatDuration(WaveformDuration)}";
+                WaveformStatus = Loc.F("Real waveform · {0}", FormatDuration(WaveformDuration));
             }
 
             if (_dispatcher.HasThreadAccess) Apply();
@@ -1091,7 +1136,7 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         {
             _logger.LogWarning("Waveform preview failed: {Message}", ex.Message);
             ShowWaveform = false;
-            WaveformStatus = "Waveform preview unavailable.";
+            WaveformStatus = Loc.T("Waveform preview unavailable.");
         }
         finally
         {
@@ -1101,12 +1146,14 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
 
     private static string FormatDuration(double seconds) => seconds > 0
         ? TimeSpan.FromSeconds(seconds).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss")
-        : "duration unavailable";
+        : Loc.T("duration unavailable");
 
     private void ScheduleValidation()
     {
-        if (!_initialized) return;        _validationCts?.Cancel();
-        _validationCts?.Dispose();
+        if (!_initialized) return;
+        // CAI-17: cancel only; never dispose a CTS whose token an
+        // in-flight validation may still hold.
+        _validationCts?.Cancel();
         _validationCts = new CancellationTokenSource();
         _ = ValidateAfterDelayAsync(_validationCts.Token);
     }
@@ -1116,7 +1163,13 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         try
         {
             await Task.Delay(300, cancellationToken);
-            if (cancellationToken.IsCancellationRequested || !HasFiles) return;
+            if (cancellationToken.IsCancellationRequested) return;
+            if (!HasFiles)
+            {
+                // CAI-17: an emptied file list must not leave stale issues.
+                SetValidation(null);
+                return;
+            }
             IsValidating = true;
             var validation = await _jobs.ValidateAsync(BuildJobRequest(), cancellationToken);
             if (cancellationToken.IsCancellationRequested) return;
@@ -1129,7 +1182,9 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsValidating = false;
+            // CAI-17: only the still-current validation clears the flag.
+            if (_validationCts is not null && cancellationToken == _validationCts.Token)
+                IsValidating = false;
         }
     }
 
@@ -1225,7 +1280,6 @@ public sealed partial class MediaToolsViewModel : ObservableObject, IDisposable
         if (_disposed) return;
         _disposed = true;
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _waveformCts?.Cancel();
         _waveformCts?.Dispose();
         _previewCts?.Cancel();

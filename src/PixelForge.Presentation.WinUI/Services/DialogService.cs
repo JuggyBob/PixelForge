@@ -102,10 +102,53 @@ public sealed class DialogService : IDialogService
 
     public async Task<ContentDialogResult> ShowDialogAsync(ContentDialog dialog)
     {
-        if (XamlRoot is null) return ContentDialogResult.None;
-        await _dialogGate.WaitAsync();
+        // PRE-19: marshal to the UI thread when called off-thread (or when
+        // XamlRoot is not yet usable) instead of silently returning None.
+        var dispatcher = App.MainWindow?.DispatcherQueue;
+        if (dispatcher is null)
+        {
+            _logger.LogWarning("Dialog dropped: no main window / UI dispatcher is available ({Title})", dialog.Title);
+            return ContentDialogResult.None;
+        }
+
+        if (!dispatcher.HasThreadAccess)
+        {
+            var completion = new TaskCompletionSource<ContentDialogResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!dispatcher.TryEnqueue(async () =>
+                {
+                    try { completion.TrySetResult(await ShowDialogOnUiAsync(dialog)); }
+                    catch (Exception ex) { completion.TrySetException(ex); }
+                }))
+            {
+                _logger.LogWarning("Dialog could not be queued to the UI thread ({Title})", dialog.Title);
+                return ContentDialogResult.None;
+            }
+            return await completion.Task;
+        }
+
+        return await ShowDialogOnUiAsync(dialog);
+    }
+
+    private async Task<ContentDialogResult> ShowDialogOnUiAsync(ContentDialog dialog)
+    {
+        if (XamlRoot is null)
+        {
+            _logger.LogWarning("Dialog dropped: no XamlRoot (window closing or not yet shown) ({Title})", dialog.Title);
+            return ContentDialogResult.None;
+        }
+
+        var acquired = false;
         try
         {
+            // PRE-19: bounded wait - a faulted dialog holding the gate must
+            // not queue later dialogs (e.g. error dialogs) indefinitely.
+            acquired = await _dialogGate.WaitAsync(TimeSpan.FromSeconds(30));
+            if (!acquired)
+            {
+                _logger.LogWarning("Dialog timed out waiting for the dialog gate ({Title})", dialog.Title);
+                return ContentDialogResult.None;
+            }
             dialog.XamlRoot = XamlRoot;
             _theme.ApplyTo(dialog.Content as FrameworkElement ?? dialog);
             try
@@ -120,7 +163,10 @@ public sealed class DialogService : IDialogService
         }
         finally
         {
-            _dialogGate.Release();
+            if (acquired)
+            {
+                try { _dialogGate.Release(); } catch (SemaphoreFullException) { }
+            }
         }
     }
 
@@ -189,15 +235,18 @@ public sealed class DialogService : IDialogService
     {        var errors = validation.Errors;
         var warnings = validation.Warnings;
         if (errors.Count == 0 && warnings.Count == 0) return;
+        // PRE-05: pass the raw (English/dynamic) messages through; the
+        // Show* methods localize exactly once. Pre-translating here made
+        // every validation message a double-T.
         if (errors.Count > 0)
         {
             await ShowErrorAsync("This operation needs attention",
-                string.Join("\n\n", errors.Select(e => Loc.T(e.Message))));
+                string.Join("\n\n", errors.Select(e => e.Message)));
         }
         else
         {
             await ShowMessageAsync("Review before processing",
-                string.Join("\n\n", warnings.Select(w => Loc.T(w.Message))));
+                string.Join("\n\n", warnings.Select(w => w.Message)));
         }
     }
 

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using PixelForge.Domain;
@@ -9,6 +11,14 @@ namespace PixelForge.Infrastructure.Persistence;
 
 public sealed class JobRepository : IJobRepository
 {
+    // Mirrors OperationSettingsSerializer.JsonOptions; keep in sync with
+    // OperationSettingsSerializer.Deserialize (see CanDecodeSettings).
+    private static readonly JsonSerializerOptions SettingsJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
     private readonly SqliteDatabase _database;
     private readonly IOperationSettingsSerializer _settingsSerializer;
     private readonly ILogger<JobRepository> _logger;
@@ -153,6 +163,35 @@ public sealed class JobRepository : IJobRepository
         await _database.WriteAsync(async (connection, transaction) =>
         {
             await UpsertJobAsync(connection, transaction, job, cancellationToken);
+            // INFRA-03: reconcile removed items in the same transaction.
+            // SaveAsync is the full-job save (single-item updates go through
+            // SaveItemAsync): any persisted item no longer on the job was
+            // removed by the user, and its row must be deleted here or it
+            // resurrects after restart (a removed pending item would then
+            // be processed despite having been deleted).
+            var currentIds = job.Items.Select(item => item.Id).ToHashSet();
+            var persistedIds = new List<Guid>();
+            await using (var select = connection.CreateCommand())
+            {
+                select.Transaction = transaction;
+                select.CommandText = "SELECT Id FROM JobItems WHERE JobId=$jobId";
+                select.Parameters.AddWithValue("$jobId", job.Id.ToString("D"));
+                await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                    persistedIds.Add(Guid.Parse(reader.GetString(0)));
+            }
+
+            foreach (var removedId in persistedIds)
+            {
+                if (currentIds.Contains(removedId)) continue;
+                await using var delete = connection.CreateCommand();
+                delete.Transaction = transaction;
+                delete.CommandText = "DELETE FROM JobItems WHERE Id=$id AND JobId=$jobId";
+                delete.Parameters.AddWithValue("$id", removedId.ToString("D"));
+                delete.Parameters.AddWithValue("$jobId", job.Id.ToString("D"));
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+            }
+
             foreach (var item in job.Items)
                 await UpsertItemAsync(connection, transaction, item, cancellationToken);
         }, cancellationToken);
@@ -169,26 +208,38 @@ public sealed class JobRepository : IJobRepository
 
     public async Task<ProcessingJob?> GetAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        return await _database.ReadAsync(async connection =>
+        // INFRA-10: both selects run in one read transaction (consistent snapshot).
+        return await _database.ReadTransactionAsync(async (connection, transaction) =>
         {
             ProcessingJob? job = null;
             await using (var command = connection.CreateCommand())
             {
+                command.Transaction = transaction;
                 command.CommandText = "SELECT * FROM Jobs WHERE Id=$id";
                 command.Parameters.AddWithValue("$id", id.ToString("D"));
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 if (await reader.ReadAsync(cancellationToken))
-                    job = ReadJob(reader);
+                    job = TryReadJob(reader);
             }
 
             if (job is null) return null;
             await using (var command = connection.CreateCommand())
             {
+                command.Transaction = transaction;
                 command.CommandText = "SELECT * FROM JobItems WHERE JobId=$id ORDER BY SortOrder, FileName";
                 command.Parameters.AddWithValue("$id", id.ToString("D"));
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
-                    job.Items.Add(ReadItem(reader));
+                {
+                    try
+                    {
+                        job.Items.Add(ReadItem(reader));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Skipping unreadable job item row for job {JobId}; database row preserved", id);
+                    }
+                }
             }
 
             return job;
@@ -199,16 +250,22 @@ public sealed class JobRepository : IJobRepository
         CancellationToken cancellationToken = default)
     {
         limit = Math.Clamp(limit, 1, 1000);
-        return await _database.ReadAsync(async connection =>
+        // INFRA-10: one read transaction spans the Jobs and JobItems selects.
+        return await _database.ReadTransactionAsync(async (connection, transaction) =>
         {
             var jobs = new List<ProcessingJob>();
             await using (var command = connection.CreateCommand())
             {
+                command.Transaction = transaction;
                 command.CommandText = "SELECT * FROM Jobs ORDER BY CreatedAt DESC LIMIT $limit";
                 command.Parameters.AddWithValue("$limit", limit);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
-                    jobs.Add(ReadJob(reader));
+                {
+                    // B6: one undecodable job must not fail loading the whole queue.
+                    if (TryReadJob(reader) is { } loadedJob)
+                        jobs.Add(loadedJob);
+                }
             }
 
             if (jobs.Count == 0) return jobs;
@@ -216,6 +273,7 @@ public sealed class JobRepository : IJobRepository
             var placeholders = string.Join(",", byId.Keys.Select((_, i) => "$p" + i));
             await using (var command = connection.CreateCommand())
             {
+                command.Transaction = transaction;
                 command.CommandText = $"SELECT * FROM JobItems WHERE JobId IN ({placeholders}) ORDER BY SortOrder, FileName";
                 var index = 0;
                 foreach (var id in byId.Keys)
@@ -223,7 +281,17 @@ public sealed class JobRepository : IJobRepository
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    var item = ReadItem(reader);
+                    JobItem item;
+                    try
+                    {
+                        item = ReadItem(reader);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Skipping unreadable job item row; database row preserved");
+                        continue;
+                    }
+
                     if (byId.TryGetValue(item.JobId, out var job)) job.Items.Add(item);
                 }
             }
@@ -432,36 +500,129 @@ public sealed class JobRepository : IJobRepository
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private ProcessingJob ReadJob(SqliteDataReader reader)
+    // B6 (docs 10 B6 / 02 B6-B7 boundary): per-job resilience on load. Returns null --
+    // job skipped/quarantined with a logged warning, its Jobs/JobItems rows preserved
+    // (never deleted here, so a newer version can read them later) -- when the stored
+    // OperationKind is unknown/newer, when SettingsJson cannot be decoded for its kind,
+    // or when the row otherwise cannot be materialized. GetRecentAsync therefore loads
+    // every other job instead of failing the whole queue. Skipping (rather than
+    // default-kind substitution via UnknownOperationSettings) is the safe choice:
+    // historical settings of an unknown kind must not be silently reinterpreted.
+    // Undefined JobState/JobItemState values alone do not quarantine a job: they do
+    // not throw and carry no settings to reinterpret.
+    private ProcessingJob? TryReadJob(SqliteDataReader reader)
     {
-        var operation = (OperationKind)reader.GetInt32(reader.GetOrdinal("Operation"));
-        var settingsJson = reader.GetString(reader.GetOrdinal("SettingsJson"));
-        return new ProcessingJob
+        Guid jobId;
+        OperationKind operation;
+        string settingsJson;
+        try
         {
-            Id = Guid.Parse(reader.GetString(reader.GetOrdinal("Id"))),
-            Operation = operation,
-            Title = reader.GetString(reader.GetOrdinal("Title")),
-            State = (JobState)reader.GetInt32(reader.GetOrdinal("State")),
-            CreatedAt = ParseDate(reader, "CreatedAt") ?? DateTimeOffset.Now,
-            StartedAt = ParseDate(reader, "StartedAt"),
-            CompletedAt = ParseDate(reader, "CompletedAt"),
-            Settings = _settingsSerializer.Deserialize(operation, settingsJson),
-            EngineId = GetNullableString(reader, "EngineId"),
-            OutputDirectory = reader.GetString(reader.GetOrdinal("OutputDirectory")),
-            Error = GetNullableString(reader, "Error"),
-            ErrorDetails = GetNullableString(reader, "ErrorDetails"),
-            SourcePath = GetNullableString(reader, "SourcePath"),
-            PreserveRelativePaths = reader.GetInt32(reader.GetOrdinal("PreserveRelativePaths")) != 0,
-            BatchSummary = GetNullableString(reader, "BatchSummary"),
-            PipelineId = GetNullableGuid(reader, "PipelineId"),
-            PipelineName = GetNullableString(reader, "PipelineName"),
-            PipelineStep = reader.IsDBNull(reader.GetOrdinal("PipelineStep"))
-                ? 0
-                : reader.GetInt32(reader.GetOrdinal("PipelineStep")),
-            PipelineStepCount = reader.IsDBNull(reader.GetOrdinal("PipelineStepCount"))
-                ? 0
-                : reader.GetInt32(reader.GetOrdinal("PipelineStepCount"))
-        };
+            jobId = Guid.Parse(reader.GetString(reader.GetOrdinal("Id")));
+            operation = (OperationKind)reader.GetInt32(reader.GetOrdinal("Operation"));
+            settingsJson = reader.GetString(reader.GetOrdinal("SettingsJson"));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Skipping job row with unreadable Id/Operation/SettingsJson; database row preserved");
+            return null;
+        }
+
+        if (!Enum.IsDefined(operation))
+        {
+            _logger.LogWarning(
+                "Skipping job {JobId} with unknown OperationKind {Operation}; database row preserved for a newer version",
+                jobId, (int)operation);
+            return null;
+        }
+
+        if (!CanDecodeSettings(operation, settingsJson))
+        {
+            _logger.LogWarning(
+                "Skipping job {JobId} whose {Operation} settings cannot be decoded; database row preserved",
+                jobId, operation);
+            return null;
+        }
+
+        try
+        {
+            return new ProcessingJob
+            {
+                Id = jobId,
+                Operation = operation,
+                Title = reader.GetString(reader.GetOrdinal("Title")),
+                State = (JobState)reader.GetInt32(reader.GetOrdinal("State")),
+                CreatedAt = ParseDate(reader, "CreatedAt") ?? DateTimeOffset.Now,
+                StartedAt = ParseDate(reader, "StartedAt"),
+                CompletedAt = ParseDate(reader, "CompletedAt"),
+                Settings = _settingsSerializer.Deserialize(operation, settingsJson),
+                EngineId = GetNullableString(reader, "EngineId"),
+                OutputDirectory = reader.GetString(reader.GetOrdinal("OutputDirectory")),
+                Error = GetNullableString(reader, "Error"),
+                ErrorDetails = GetNullableString(reader, "ErrorDetails"),
+                SourcePath = GetNullableString(reader, "SourcePath"),
+                PreserveRelativePaths = reader.GetInt32(reader.GetOrdinal("PreserveRelativePaths")) != 0,
+                BatchSummary = GetNullableString(reader, "BatchSummary"),
+                PipelineId = GetNullableGuid(reader, "PipelineId"),
+                PipelineName = GetNullableString(reader, "PipelineName"),
+                PipelineStep = reader.IsDBNull(reader.GetOrdinal("PipelineStep"))
+                    ? 0
+                    : reader.GetInt32(reader.GetOrdinal("PipelineStep")),
+                PipelineStepCount = reader.IsDBNull(reader.GetOrdinal("PipelineStepCount"))
+                    ? 0
+                    : reader.GetInt32(reader.GetOrdinal("PipelineStepCount"))
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Skipping job {JobId} that could not be read; database row preserved", jobId);
+            return null;
+        }
+    }
+
+    // OperationSettingsSerializer intentionally falls back to defaults on JsonException
+    // (its public contract for non-repository callers) and has no logger, so on the
+    // load path it cannot surface corrupt settings. Strictly decode here first:
+    // undecodable settings quarantine the job above instead of silently substituting
+    // defaults for a valid kind. Blank/null JSON stays decodable (serializer maps it
+    // to defaults legitimately) and a JSON "null" literal decodes to null -> defaults.
+    // Keep this switch + SettingsJsonOptions in sync with
+    // OperationSettingsSerializer.Deserialize.
+    private static bool CanDecodeSettings(OperationKind operation, string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return true;
+
+        try
+        {
+            OperationSettings? decoded = operation switch
+            {
+                OperationKind.ImageConvert => JsonSerializer.Deserialize<ImageConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.AudioConvert => JsonSerializer.Deserialize<AudioConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.VideoConvert => JsonSerializer.Deserialize<VideoConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.UpscaleTraditional or OperationKind.UpscaleAi =>
+                    JsonSerializer.Deserialize<UpscaleSettings>(json, SettingsJsonOptions),
+                OperationKind.VideoUpscale => JsonSerializer.Deserialize<VideoUpscaleSettings>(json, SettingsJsonOptions),
+                OperationKind.OcrDocument => JsonSerializer.Deserialize<OcrSettings>(json, SettingsJsonOptions),
+                OperationKind.GenerateImage => JsonSerializer.Deserialize<ImageGenerationSettings>(json, SettingsJsonOptions),
+                OperationKind.DocumentConvert => JsonSerializer.Deserialize<DocumentConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.EbookConvert => JsonSerializer.Deserialize<EbookConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.ArchiveConvert => JsonSerializer.Deserialize<ArchiveConversionSettings>(json, SettingsJsonOptions),
+                OperationKind.AudioProcess => JsonSerializer.Deserialize<AudioToolSettings>(json, SettingsJsonOptions),
+                OperationKind.ImageProcess => JsonSerializer.Deserialize<ImageToolSettings>(json, SettingsJsonOptions),
+                OperationKind.VideoProcess => JsonSerializer.Deserialize<VideoToolSettings>(json, SettingsJsonOptions),
+                // INFRA-26: default arm is NOT decodable. A future OperationKind
+                // added to the enum without updating this switch (and the
+                // serializer - DOM slice owns that half) must be quarantined
+                // as unknown, never silently reinterpreted as defaults.
+                _ => throw new InvalidOperationException($"No settings decoder for OperationKind.{operation}")
+            };
+            _ = decoded;
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     private static Guid? GetNullableGuid(SqliteDataReader reader, string column)
@@ -470,13 +631,22 @@ public sealed class JobRepository : IJobRepository
         return Guid.TryParse(value, out var id) ? id : null;
     }
 
-    private static JobItem ReadItem(SqliteDataReader reader)
+    // Instance (not static) so corrupt JSON columns can be logged via this
+    // repository's logger through PersistenceJson's optional onError hook (B19);
+    // the corrupt-column fallback itself (null/empty) is unchanged.
+    private JobItem ReadItem(SqliteDataReader reader)
     {
         var state = (JobItemState)reader.GetInt32(reader.GetOrdinal("State"));
+        var itemId = Guid.Parse(reader.GetString(reader.GetOrdinal("Id")));
+        var jobId = Guid.Parse(reader.GetString(reader.GetOrdinal("JobId")));
+        var inputInfoJson = GetNullableString(reader, "InputInfoJson");
+        var outputInfoJson = GetNullableString(reader, "OutputInfoJson");
+        var additionalOutputPathsJson = GetNullableString(reader, "AdditionalOutputPathsJson");
+        var warningsJson = GetNullableString(reader, "WarningsJson");
         return new JobItem
         {
-            Id = Guid.Parse(reader.GetString(reader.GetOrdinal("Id"))),
-            JobId = Guid.Parse(reader.GetString(reader.GetOrdinal("JobId"))),
+            Id = itemId,
+            JobId = jobId,
             InputPath = reader.GetString(reader.GetOrdinal("InputPath")),
             FileName = reader.GetString(reader.GetOrdinal("FileName")),
             RelativeDirectory = GetNullableString(reader, "RelativeDirectory"),
@@ -506,12 +676,15 @@ public sealed class JobRepository : IJobRepository
                 ? null
                 : reader.GetInt64(reader.GetOrdinal("OutputBytes")),
             Attempt = reader.GetInt32(reader.GetOrdinal("Attempt")),
-            InputInfo = PersistenceJson.Deserialize<MediaInfo>(GetNullableString(reader, "InputInfoJson")),
-            OutputInfo = PersistenceJson.Deserialize<MediaInfo>(GetNullableString(reader, "OutputInfoJson")),
+            InputInfo = PersistenceJson.Deserialize<MediaInfo>(inputInfoJson,
+                ex => _logger.LogWarning(ex, "Corrupt InputInfoJson for job item {ItemId}; treating as unavailable", itemId)),
+            OutputInfo = PersistenceJson.Deserialize<MediaInfo>(outputInfoJson,
+                ex => _logger.LogWarning(ex, "Corrupt OutputInfoJson for job item {ItemId}; treating as unavailable", itemId)),
             OutputFormatId = GetNullableString(reader, "OutputFormatId"),
-            AdditionalOutputPaths = PersistenceJson.Deserialize<List<string>>(
-                GetNullableString(reader, "AdditionalOutputPathsJson")) ?? [],
-            Warnings = PersistenceJson.Deserialize<List<string>>(GetNullableString(reader, "WarningsJson")) ?? [],
+            AdditionalOutputPaths = PersistenceJson.Deserialize<List<string>>(additionalOutputPathsJson,
+                ex => _logger.LogWarning(ex, "Corrupt AdditionalOutputPathsJson for job item {ItemId}; treating as empty", itemId)) ?? [],
+            Warnings = PersistenceJson.Deserialize<List<string>>(warningsJson,
+                ex => _logger.LogWarning(ex, "Corrupt WarningsJson for job item {ItemId}; treating as empty", itemId)) ?? [],
             VerificationSummary = GetNullableString(reader, "VerificationSummary"),
             IsBatchChild = reader.GetInt32(reader.GetOrdinal("IsBatchChild")) != 0,
             SortOrder = reader.GetInt32(reader.GetOrdinal("SortOrder"))

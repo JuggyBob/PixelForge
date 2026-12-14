@@ -52,6 +52,19 @@ public abstract partial class PipelineNodeViewModel : ObservableObject
 
     public abstract PipelineNodeDefinition ToDefinition();
 
+    /// <summary>
+    /// Applies a snapshot definition to this existing instance (undo/redo),
+    /// preserving identity for canvas controls and settings editors already
+    /// bound to it. Editor-side ConfigurationChanged handlers are suppressed
+    /// by the caller while a snapshot is applied.
+    /// </summary>
+    public virtual void ApplyDefinition(PipelineNodeDefinition definition)
+    {
+        X = definition.X;
+        Y = definition.Y;
+        IsExpanded = definition.IsExpanded;
+    }
+
     public virtual void RefreshLocalization()
     {
     }
@@ -88,6 +101,9 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
 {
     private readonly IMediaInspector _inspector;
     private readonly IThumbnailService _thumbnails;
+    private readonly List<Task> _pendingLoads = [];
+    private readonly object _pendingGate = new();
+    private int _loadGeneration;
 
     public PipelineInputNodeViewModel(PipelineNodeDefinition definition, IMediaInspector inspector,
         IThumbnailService thumbnails) : base(definition)
@@ -97,8 +113,13 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
         IconGlyph = "\uE8B7";
         FolderPath = definition.Input.FolderPath;
         Recursive = definition.Input.Recursive;
-        foreach (var path in definition.Input.Paths)
-            _ = AddPathAsync(path, notify: false);
+        PreserveFolderStructure = definition.Input.PreserveFolderStructure;
+        // Tracked load (not fire-and-forget): the editor awaits
+        // WhenLoadedAsync() on every save/flush/close/undo path before
+        // building a definition, so inputs still inspecting can never be
+        // persisted as missing. AddPathsAsync loads sequentially, which
+        // also keeps the duplicate-path check in AddPathCoreAsync valid.
+        _ = TrackLoad(AddPathsAsync(definition.Input.Paths, notify: false));
         RefreshLocalization();
     }
 
@@ -111,6 +132,15 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
     [ObservableProperty] private ImageSource? _preview;
     [ObservableProperty] private string _fileCountText = "";
     [ObservableProperty] private string _previewDetail = "";
+    [ObservableProperty] private string _loadError = "";
+
+    public bool HasLoadError => !string.IsNullOrWhiteSpace(LoadError);
+
+    partial void OnLoadErrorChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasLoadError));
+        RefreshSummary();
+    }
 
     public bool HasFiles => Files.Count > 0;
     public bool IsFolderMode => !string.IsNullOrWhiteSpace(FolderPath);
@@ -123,12 +153,89 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
         await RefreshPreviewAsync();
     }
 
-    private async Task AddPathAsync(string path, bool notify)
+    private Task TrackLoad(Task task)
+    {
+        lock (_pendingGate)
+        {
+            _pendingLoads.RemoveAll(t => t.IsCompleted);
+            _pendingLoads.Add(task);
+        }
+
+        return task;
+    }
+
+    /// <summary>
+    /// Completes when every tracked input load (initial definition paths,
+    /// later adds, preview refreshes) has finished. Loops until quiescent
+    /// so loads started while awaiting are also covered. Per-path failures
+    /// are recorded in LoadError by AddPathCoreAsync, so this does not throw
+    /// for an unreadable file.
+    /// </summary>
+    public async Task WhenLoadedAsync()
+    {
+        while (true)
+        {
+            Task[] pending;
+            lock (_pendingGate)
+            {
+                _pendingLoads.RemoveAll(t => t.IsCompleted);
+                pending = [.. _pendingLoads];
+            }
+
+            if (pending.Length == 0) return;
+            try
+            {
+                await Task.WhenAll(pending);
+            }
+            catch
+            {
+                // AddPathCoreAsync records inspection failures on the node;
+                // anything reaching here was already surfaced or is a
+                // completed fault pruned on the next iteration.
+            }
+        }
+    }
+
+    private void RecordLoadError(string path, Exception ex)
+    {
+        Status = PipelineNodeStatus.Invalid;
+        if (string.IsNullOrWhiteSpace(LoadError))
+            LoadError = $"{path}: {ex.Message}";
+        RefreshSummary();
+    }
+
+    private Task AddPathAsync(string path, bool notify) => TrackLoad(AddPathCoreAsync(path, notify));
+
+    private async Task AddPathCoreAsync(string path, bool notify)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
-        var fullPath = Path.GetFullPath(path);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+        {
+            RecordLoadError(path, ex);
+            return;
+        }
+
         if (Files.Any(f => string.Equals(f.Path, fullPath, StringComparison.OrdinalIgnoreCase))) return;
-        var info = await _inspector.InspectAsync(fullPath);
+        var generation = _loadGeneration;
+        MediaInfo info;
+        try
+        {
+            info = await _inspector.InspectAsync(fullPath);
+        }
+        catch (Exception ex)
+        {
+            RecordLoadError(fullPath, ex);
+            return;
+        }
+
+        // Cleared/replaced while inspecting: discard instead of
+        // resurrecting a path the user just removed.
+        if (generation != _loadGeneration) return;
         var item = new PipelineInputFileViewModel(info);
         Files.Add(item);
         RefreshCounts();
@@ -149,6 +256,8 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
 
     public void ClearFiles()
     {
+        _loadGeneration++;
+        LoadError = "";
         Files.Clear();
         Preview = null;
         PreviewDetail = "";
@@ -161,7 +270,7 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
         if (Files.Remove(file))
         {
             RefreshCounts();
-            _ = RefreshPreviewAsync();
+            TrackLoad(RefreshPreviewAsync());
             RaiseConfigurationChanged();
         }
     }
@@ -197,6 +306,42 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
         PreviewDetail = first.Detail;
     }
 
+    public override void ApplyDefinition(PipelineNodeDefinition definition)
+    {
+        base.ApplyDefinition(definition);
+        _loadGeneration++;
+        LoadError = "";
+        FolderPath = string.IsNullOrWhiteSpace(definition.Input.FolderPath) ? null : definition.Input.FolderPath;
+        Recursive = definition.Input.Recursive;
+        PreserveFolderStructure = definition.Input.PreserveFolderStructure;
+
+        var wanted = definition.Input.Paths;
+        foreach (var file in Files
+                     .Where(f => !wanted.Any(p => string.Equals(p, f.Path, StringComparison.OrdinalIgnoreCase)))
+                     .ToList())
+            Files.Remove(file);
+        foreach (var path in wanted)
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(path);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (Files.Any(f => string.Equals(f.Path, fullPath, StringComparison.OrdinalIgnoreCase))) continue;
+            _ = AddPathAsync(path, notify: false);
+        }
+
+        Preview = null;
+        RefreshCounts();
+        RefreshSummary();
+    }
+
     public override PipelineNodeDefinition ToDefinition() => new()
     {
         Id = Id,
@@ -223,9 +368,10 @@ public sealed partial class PipelineInputNodeViewModel : PipelineNodeViewModel
 
     protected override void RefreshSummary()
     {
-        Summary = IsFolderMode
+        var summary = IsFolderMode
             ? Loc.F("{0} · folder", FileCountText)
             : FileCountText;
+        Summary = HasLoadError ? summary + " · " + Loc.T("Load failed") : summary;
     }
 }
 
@@ -303,6 +449,8 @@ public sealed partial class PipelineOutputNodeViewModel : PipelineNodeViewModel
         FileNameSuffix = definition.Output.FileNameSuffix;
         KeepIntermediateFiles = definition.Output.KeepIntermediateFiles;
         PreserveFolderStructure = definition.Output.PreserveFolderStructure;
+        HideOutputFiles = definition.Output.HideOutputFiles;
+        UseInputFolderAsOutput = definition.Output.UseInputFolderAsOutput;
         SelectedCollision = CollisionOptions.FirstOrDefault(o => o.Value == definition.Output.CollisionPolicy)
                             ?? CollisionOptions[0];
         RefreshLocalization();
@@ -322,6 +470,11 @@ public sealed partial class PipelineOutputNodeViewModel : PipelineNodeViewModel
     [ObservableProperty] private Option<CollisionPolicy>? _selectedCollision;
     [ObservableProperty] private bool _keepIntermediateFiles;
     [ObservableProperty] private bool _preserveFolderStructure = true;
+    [ObservableProperty] private bool _hideOutputFiles;
+    [ObservableProperty] private bool _useInputFolderAsOutput;
+
+    partial void OnHideOutputFilesChanged(bool value) => RaiseConfigurationChanged();
+    partial void OnUseInputFolderAsOutputChanged(bool value) => RaiseConfigurationChanged();
     [ObservableProperty] private bool _isFolderOutput;
     [ObservableProperty] private string _outputSummary = "";
 
@@ -350,9 +503,25 @@ public sealed partial class PipelineOutputNodeViewModel : PipelineNodeViewModel
             FileNameSuffix = FileNameSuffix,
             CollisionPolicy = SelectedCollision?.Value ?? CollisionPolicy.UniqueName,
             KeepIntermediateFiles = KeepIntermediateFiles,
-            PreserveFolderStructure = PreserveFolderStructure
+            PreserveFolderStructure = PreserveFolderStructure,
+            HideOutputFiles = HideOutputFiles,
+            UseInputFolderAsOutput = UseInputFolderAsOutput
         }
     };
+
+    public override void ApplyDefinition(PipelineNodeDefinition definition)
+    {
+        base.ApplyDefinition(definition);
+        Directory = definition.Output.Directory;
+        FileNameSuffix = definition.Output.FileNameSuffix;
+        KeepIntermediateFiles = definition.Output.KeepIntermediateFiles;
+        PreserveFolderStructure = definition.Output.PreserveFolderStructure;
+        HideOutputFiles = definition.Output.HideOutputFiles;
+        UseInputFolderAsOutput = definition.Output.UseInputFolderAsOutput;
+        SelectedCollision = CollisionOptions.FirstOrDefault(o => o.Value == definition.Output.CollisionPolicy)
+                            ?? CollisionOptions[0];
+        RefreshSummary();
+    }
 
     public override void RefreshLocalization()
     {
@@ -396,13 +565,30 @@ public sealed partial class PipelineActionNodeViewModel : PipelineNodeViewModel
 
     public override string ActionId => _descriptor.Id;
     public PipelineActionDescriptor Descriptor => _descriptor;
-    public OperationSettings Settings { get; }
+    public OperationSettings Settings { get; private set; }
     public IReadOnlyList<PipelineFieldDescriptor> Fields => _descriptor.Fields;
     public bool IsTerminal => _descriptor.IsTerminal;
 
     public void NotifySettingsChanged()
     {
         RaiseConfigurationChanged();
+    }
+
+    public override void ApplyDefinition(PipelineNodeDefinition definition)
+    {
+        base.ApplyDefinition(definition);
+        try
+        {
+            Settings = string.IsNullOrWhiteSpace(definition.ConfigurationJson)
+                ? _descriptor.CreateSettings()
+                : _serializer.Deserialize(_descriptor.Operation, definition.ConfigurationJson);
+        }
+        catch
+        {
+            Settings = _descriptor.CreateSettings();
+        }
+
+        RefreshSummary();
     }
 
     public override PipelineNodeDefinition ToDefinition() => new()
@@ -436,7 +622,7 @@ public sealed partial class PipelineActionNodeViewModel : PipelineNodeViewModel
 public sealed partial class PipelineUnavailableNodeViewModel : PipelineNodeViewModel
 {
     private readonly string _actionId;
-    private readonly string? _configurationJson;
+    private string? _configurationJson;
 
     public PipelineUnavailableNodeViewModel(PipelineNodeDefinition definition) : base(definition)
     {
@@ -449,6 +635,13 @@ public sealed partial class PipelineUnavailableNodeViewModel : PipelineNodeViewM
     public override string ActionId => _actionId;
     public string? ConfigurationJson => _configurationJson;
     public string UnavailableDetail => _actionId;
+
+    public override void ApplyDefinition(PipelineNodeDefinition definition)
+    {
+        base.ApplyDefinition(definition);
+        _configurationJson = definition.ConfigurationJson;
+        RefreshSummary();
+    }
 
     public override PipelineNodeDefinition ToDefinition() => new()
     {
@@ -506,6 +699,11 @@ internal static class PipelineNodeSummary
                     if (!string.IsNullOrWhiteSpace(upscale.ModelId)) parts.Add(upscale.ModelId);
                     parts.Add(Loc.T(upscale.ExecutionProvider.ToString()));
                 }
+                break;
+            case ImageGenerationSettings generation:
+                if (!string.IsNullOrWhiteSpace(generation.ModelId)) parts.Add(generation.ModelId);
+                parts.Add(Loc.F("×{0}", generation.BatchCount));
+                parts.Add(Loc.F("{0} × {1}", generation.Width, generation.Height));
                 break;
             case ImageToolSettings imageTool:
                 parts.Add(Loc.T(imageTool.Tool switch

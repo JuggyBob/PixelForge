@@ -29,8 +29,12 @@ public static class LlamaCppRuntimeCatalog
 
     public static readonly IReadOnlyList<LlamaCppRuntimeDescriptor> All = [Vulkan];
 
-    public static LlamaCppRuntimeDescriptor? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id)
+    // DOM-08: shared normalization (trim + OrdinalIgnoreCase), Id-only.
+    public static LlamaCppRuntimeDescriptor? Find(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null
             ? null
-            : All.FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.OrdinalIgnoreCase));
+            : All.FirstOrDefault(r => string.Equals(r.Id, value, StringComparison.OrdinalIgnoreCase));
+    }
 }

@@ -48,6 +48,10 @@ public static class LocalizationService
     private static List<PatternEntry> _patterns = [];
     private static bool _patternsBuilt;
     private static readonly Dictionary<string, string> PatternCache = new(StringComparer.Ordinal);
+    // PRE-14: bumped (under Gate) whenever the catalog changes and the
+    // pattern cache is cleared, so a concurrent T() can only insert its
+    // result if it still belongs to the current language generation.
+    private static long _patternGeneration;
 
     private sealed record PatternEntry(Regex Regex, string Key, IReadOnlyDictionary<int, int> GroupIndexes);
 
@@ -123,6 +127,7 @@ public static class LocalizationService
                     ? catalog
                     : LoadCatalog(DefaultLocale);
             PatternCache.Clear();
+            _patternGeneration++;
         }
 
         ApplyCulture(CurrentCulture);
@@ -243,6 +248,7 @@ public static class LocalizationService
     public static string T(string? source)
     {
         if (string.IsNullOrEmpty(source)) return source ?? "";
+        long generation;
         lock (Gate)
         {
             if (_current.TryGetValue(source, out var value) && !string.IsNullOrEmpty(value))
@@ -251,17 +257,25 @@ public static class LocalizationService
                 return fallback;
             if (PatternCache.TryGetValue(source, out var cached))
                 return cached;
+            generation = _patternGeneration;
         }
 
         var patterned = TranslatePattern(source);
-        if (patterned is null) return source;
         lock (Gate)
         {
-            if (PatternCache.Count >= 4096) PatternCache.Clear();
-            PatternCache[source] = patterned;
+            // PRE-14: insert (positive or negative) only when the language
+            // generation is unchanged since the lookup began; otherwise a
+            // stale-language result would be resurrected after a switch.
+            // Negative results are cached as the source itself so repeated
+            // unmatched dynamic strings skip the full pattern scan.
+            if (generation == _patternGeneration)
+            {
+                if (PatternCache.Count >= 4096) PatternCache.Clear();
+                PatternCache[source] = patterned ?? source;
+            }
         }
 
-        return patterned;
+        return patterned ?? source;
     }
 
     /// <summary>
@@ -296,6 +310,14 @@ public static class LocalizationService
             }
 
             if (string.IsNullOrEmpty(template)) continue;
+
+            // Identity template (the source locale, or an untranslated entry
+            // whose value equals its key): the matched source is already the
+            // formatted text, so return it unchanged. Re-substituting would
+            // re-mangle strings that pass through T() more than once.
+            if (string.Equals(template, entry.Key, StringComparison.Ordinal))
+                return source;
+
             return Regex.Replace(template, @"\{(\d+)\}", replacement =>
             {
                 if (!int.TryParse(replacement.Groups[1].Value, out var index)) return replacement.Value;
@@ -326,7 +348,8 @@ public static class LocalizationService
             var regex = new System.Text.StringBuilder("^");
             var groupIndexes = new Dictionary<int, int>();
             var position = 0;
-            var group = 0;
+            // .NET regex group 0 is the whole match; capturing groups start at 1.
+            var group = 1;
             foreach (Match token in Regex.Matches(key, @"\{(\d+)\}"))
             {
                 regex.Append(Regex.Escape(key[position..token.Index]));

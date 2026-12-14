@@ -5,6 +5,16 @@ namespace PixelForge.Domain.Capabilities;
 /// <summary>
 /// Metadata for a focused media tool. The category is the single source of
 /// truth used to filter the tool picker and to reject incompatible requests.
+/// <para>
+/// DOM-07 single vocabulary: <see cref="Id"/> is the stable picker/persistence
+/// identity, but execution vocabularies are the typed tool enums
+/// (<see cref="AudioToolOperation"/>, <see cref="ImageToolOperation"/>,
+/// <see cref="VideoToolOperation"/>). A few catalog ids deliberately differ
+/// from their enum member names (ImageMetadata, VideoTrim, VideoMerge,
+/// VideoMetadata); consumers must map id to enum through the typed
+/// <c>TryMap*</c> methods on <see cref="MediaToolCatalog"/> and fail visibly
+/// when mapping fails — never fall back to a default operation.
+/// </para>
 /// </summary>
 public sealed record MediaToolDefinition(string Id, string Label, MediaCategory Category, string Description)
     : INotifyPropertyChanged
@@ -58,7 +68,111 @@ public static class MediaToolCatalog
     public static MediaToolDefinition? DefaultFor(MediaCategory category) =>
         All.FirstOrDefault(t => t.Category == category);
 
-    public static bool IsCompatible(MediaCategory category, string? toolId) =>
-        !string.IsNullOrWhiteSpace(toolId) &&
-        All.Any(t => t.Category == category && string.Equals(t.Id, toolId, StringComparison.Ordinal));
+    /// <summary>DOM-08: trimmed, case-insensitive (OrdinalIgnoreCase) id match.</summary>
+    public static bool IsCompatible(MediaCategory category, string? toolId)
+    {
+        var id = CatalogLookup.NormalizeId(toolId);
+        return id is not null &&
+               All.Any(t => t.Category == category && string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Finds a tool definition by category and id (trimmed, OrdinalIgnoreCase).</summary>
+    public static MediaToolDefinition? Find(MediaCategory category, string? toolId)
+    {
+        var id = CatalogLookup.NormalizeId(toolId);
+        return id is null
+            ? null
+            : All.FirstOrDefault(t => t.Category == category && string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // DOM-07 typed Id -> enum mapping. Returns false (operation = default)
+    // when the id is unknown for the category; consumers must surface that
+    // instead of substituting a default operation.
+    public static bool TryMap(string? toolId, out AudioToolOperation operation)
+    {
+        var id = CatalogLookup.NormalizeId(toolId);
+        operation = id switch
+        {
+            "NormalizeLoudness" => AudioToolOperation.NormalizeLoudness,
+            "ReduceNoise" => AudioToolOperation.ReduceNoise,
+            "RemoveSilence" => AudioToolOperation.RemoveSilence,
+            "Trim" => AudioToolOperation.Trim,
+            "Merge" => AudioToolOperation.Merge,
+            "ConvertChannelsAndRate" => AudioToolOperation.ConvertChannelsAndRate,
+            "EditMetadata" => AudioToolOperation.EditMetadata,
+            "ExtractFromVideo" => AudioToolOperation.ExtractFromVideo,
+            _ => default
+        };
+        // Audio catalog ids equal enum names, but match case-insensitively
+        // like every other catalog lookup (DOM-08) rather than by switch arm.
+        if (id is not null && All.Any(t => t.Category == MediaCategory.Audio &&
+                string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase)) &&
+            Enum.TryParse(id, ignoreCase: true, out AudioToolOperation parsed))
+        {
+            operation = parsed;
+            return true;
+        }
+
+        operation = default;
+        return false;
+    }
+
+    public static bool TryMap(string? toolId, out ImageToolOperation operation)
+    {
+        var id = CatalogLookup.NormalizeId(toolId);
+        operation = id switch
+        {
+            "Optimize" => ImageToolOperation.Optimize,
+            "BatchEdit" => ImageToolOperation.BatchEdit,
+            "RemoveBackground" => ImageToolOperation.RemoveBackground,
+            "ImageMetadata" => ImageToolOperation.EditMetadata,
+            _ => default
+        };
+        return id is not null && All.Any(t => t.Category == MediaCategory.Image &&
+                   string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static bool TryMap(string? toolId, out VideoToolOperation operation)
+    {
+        var id = CatalogLookup.NormalizeId(toolId);
+        operation = id switch
+        {
+            "Compress" => VideoToolOperation.Compress,
+            "VideoTrim" => VideoToolOperation.Trim,
+            "VideoMerge" => VideoToolOperation.Merge,
+            "Stabilize" => VideoToolOperation.Stabilize,
+            "Thumbnail" => VideoToolOperation.Thumbnail,
+            "Gif" => VideoToolOperation.Gif,
+            "ExtractAudio" => VideoToolOperation.ExtractAudio,
+            "ReplaceAudio" => VideoToolOperation.ReplaceAudio,
+            "Subtitles" => VideoToolOperation.Subtitles,
+            "VideoMetadata" => VideoToolOperation.EditMetadata,
+            "HdrToSdr" => VideoToolOperation.HdrToSdr,
+            "ResizeFrameRate" => VideoToolOperation.ResizeFrameRate,
+            _ => default
+        };
+        return id is not null && All.Any(t => t.Category == MediaCategory.Video &&
+                   string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Maps a catalog definition to its typed audio operation.</summary>
+    public static bool TryMap(MediaToolDefinition? tool, out AudioToolOperation operation)
+    {
+        operation = default;
+        return tool is not null && tool.Category == MediaCategory.Audio && TryMap(tool.Id, out operation);
+    }
+
+    /// <summary>Maps a catalog definition to its typed image operation.</summary>
+    public static bool TryMap(MediaToolDefinition? tool, out ImageToolOperation operation)
+    {
+        operation = default;
+        return tool is not null && tool.Category == MediaCategory.Image && TryMap(tool.Id, out operation);
+    }
+
+    /// <summary>Maps a catalog definition to its typed video operation.</summary>
+    public static bool TryMap(MediaToolDefinition? tool, out VideoToolOperation operation)
+    {
+        operation = default;
+        return tool is not null && tool.Category == MediaCategory.Video && TryMap(tool.Id, out operation);
+    }
 }

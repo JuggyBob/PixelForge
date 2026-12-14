@@ -38,6 +38,8 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
         _editIncludeSubdirectories = rule.IncludeSubdirectories;
         _editIgnoreProcessed = rule.IgnorePreviouslyProcessed;
         _editEnabled = rule.IsEnabled;
+        _editUseInputFolder = rule.UseInputFolderAsOutput;
+        _editHideGeneratedFiles = rule.Settings.HideOutputFiles;
         var editModelId = rule.Settings is UpscaleSettings u ? u.ModelId :
             rule.Settings is VideoUpscaleSettings v ? v.ImageModelId : "";
         var editInterpolationModelId = rule.Settings is VideoUpscaleSettings v2
@@ -87,6 +89,8 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
     [ObservableProperty] private bool _editIncludeSubdirectories;
     [ObservableProperty] private bool _editIgnoreProcessed;
     [ObservableProperty] private bool _editEnabled;
+    [ObservableProperty] private bool _editUseInputFolder;
+    [ObservableProperty] private bool _editHideGeneratedFiles;
     [ObservableProperty] private WatchModelChoice? _editImageModel;
     [ObservableProperty] private WatchModelChoice? _editInterpolationModel;
     [ObservableProperty] private Option<ResamplingAlgorithm> _editAlgorithm =
@@ -111,11 +115,37 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
         _syncing = false;
     }
 
+    /// <summary>
+    /// Re-resolves the edit-draft model selections against the owner's
+    /// rebuilt choice lists (OP-19), preserving the selected model Ids so
+    /// an expanded editor's ComboBoxes never point at detached instances.
+    /// </summary>
+    public void RefreshEditModelChoices()
+    {
+        var imageId = EditImageModel?.Id;
+        if (!string.IsNullOrWhiteSpace(imageId))
+            EditImageModel = ImageModels.FirstOrDefault(c =>
+                                 string.Equals(c.Id, imageId, StringComparison.OrdinalIgnoreCase))
+                             ?? EditImageModel;
+        var interpolationId = EditInterpolationModel?.Id;
+        if (!string.IsNullOrWhiteSpace(interpolationId))
+            EditInterpolationModel = InterpolationModels.FirstOrDefault(c =>
+                                         string.Equals(c.Id, interpolationId, StringComparison.OrdinalIgnoreCase))
+                                     ?? EditInterpolationModel;
+        OnPropertyChanged(nameof(EditImageModel));
+        OnPropertyChanged(nameof(EditInterpolationModel));
+    }
+
     public void ApplyRule(WatchFolderRule rule)
     {
         _rule = rule;
         SyncEnabled(rule.IsEnabled);
-        ResetDraft();
+        // OP-02: a routine refresh (e.g. a watched file failing, which
+        // raises RulesChanged) must never clobber an in-progress edit
+        // draft. The stored rule still updates underneath; BeginEdit -
+        // the next edit session - resets from it, and Save/Cancel resolve
+        // the draft explicitly.
+        if (!IsEditing) ResetDraft();
         OnPropertyChanged(nameof(Name));
         OnPropertyChanged(nameof(InputDirectory));
         OnPropertyChanged(nameof(OutputDirectory));
@@ -161,6 +191,8 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
         EditIncludeSubdirectories = _rule.IncludeSubdirectories;
         EditIgnoreProcessed = _rule.IgnorePreviouslyProcessed;
         EditEnabled = _rule.IsEnabled;
+        EditUseInputFolder = _rule.UseInputFolderAsOutput;
+        EditHideGeneratedFiles = _rule.Settings.HideOutputFiles;
         var imageId = _rule.Settings is UpscaleSettings u ? u.ModelId :
             _rule.Settings is VideoUpscaleSettings v ? v.ImageModelId : null;
         var interpolationId = _rule.Settings is VideoUpscaleSettings v2 ? v2.InterpolationModelId : null;
@@ -178,6 +210,12 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
         EditAlgorithm = Algorithms.FirstOrDefault(a =>
                             _rule.Settings is UpscaleSettings us && a.Value == us.Algorithm)
                         ?? Algorithms.First(a => a.Value == ResamplingAlgorithm.Lanczos);
+        // Owner model lists are rebuilt (records) by RefreshModels; an
+        // equal draft reselection would otherwise leave the edit pickers
+        // blank after their ItemsSource was cleared.
+        OnPropertyChanged(nameof(EditImageModel));
+        OnPropertyChanged(nameof(EditInterpolationModel));
+        OnPropertyChanged(nameof(EditAlgorithm));
     }
 
     [RelayCommand]
@@ -185,12 +223,15 @@ public sealed partial class WatchFolderItemViewModel : ObservableObject
     {
         var updated = _rule.Clone();
         updated.Name = string.IsNullOrWhiteSpace(EditName) ? "Watched folder" : EditName.Trim();
-        updated.InputDirectory = EditInput;
-        updated.OutputDirectory = EditOutput;
+        updated.InputDirectory = EditInput?.Trim() ?? "";
+        updated.OutputDirectory = EditOutput?.Trim() ?? "";
         updated.IncludeSubdirectories = EditIncludeSubdirectories;
         updated.IgnorePreviouslyProcessed = EditIgnoreProcessed;
         updated.IsEnabled = EditEnabled;
-        updated.Settings.OutputDirectory = EditOutput;
+        updated.Settings.OutputDirectory = updated.OutputDirectory;
+        updated.UseInputFolderAsOutput = EditUseInputFolder;
+        updated.Settings.HideOutputFiles = EditHideGeneratedFiles;
+        updated.Settings.UseInputFolderAsOutput = EditUseInputFolder;
         if (updated.Settings is UpscaleSettings upscale)
         {
             upscale.ModelId = EditImageModel?.Id ?? upscale.ModelId;
@@ -233,8 +274,34 @@ public sealed record WatchModelChoice(ModelDescriptor Descriptor, bool IsInstall
     public string Id => Descriptor.Id;
     public string Name => Descriptor.Name;
     public string Status => IsInstalled ? "Installed" : "Download required";
+    public string IntendedUse => Descriptor.IntendedUse;
+    public string DisplaySize => Descriptor.DisplaySize;
+    public string LicenseName => Descriptor.LicenseName;
+    public string TagsText => string.Join(" · ", Descriptor.Tags);
+    public bool IsRecommended => Descriptor.IsRecommended;
+    public int ScaleFactor => Descriptor.ScaleFactor;
+    public string MetadataDetail
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (IsRecommended) parts.Add(LocalizationService.T("Recommended"));
+            parts.Add(Descriptor.Task switch
+            {
+                ModelTask.FrameInterpolation => LocalizationService.T("Frame interpolation"),
+                ModelTask.ImageRestore => LocalizationService.T("Restoration · 1×"),
+                _ => $"{Descriptor.ScaleFactor}×"
+            });
+            if (!string.IsNullOrWhiteSpace(Descriptor.Architecture)) parts.Add(Descriptor.Architecture);
+            if (!string.IsNullOrWhiteSpace(IntendedUse)) parts.Add(IntendedUse);
+            if (!string.IsNullOrWhiteSpace(TagsText)) parts.Add(TagsText);
+            parts.Add(DisplaySize);
+            if (!string.IsNullOrWhiteSpace(LicenseName)) parts.Add(LicenseName);
+            return string.Join(" · ", parts);
+        }
+    }
     public void RefreshLocalization() =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Status)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
     public override string ToString() => $"{Descriptor.Name} - {Status}";
 }
 
@@ -248,15 +315,21 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
     private readonly IAppPaths _paths;
     private readonly ISettingsService _settings;
     private readonly INotificationService _notifications;
+    private readonly IDialogService _dialogs;
     private readonly IAppLogger _logger;
     private readonly DispatcherQueue _dispatcher;
     private bool _initialized;
     private bool _disposed;
+    private int _refreshGeneration;
+    // OP-17: serialized latest-wins queue for IsEnabled toggles.
+    private readonly SemaphoreSlim _setEnabledGate = new(1, 1);
+    private readonly Dictionary<Guid, int> _setEnabledGenerations = [];
     private bool _loadingFormats;
 
     public WatchFoldersViewModel(IWatchFolderService watch, ICapabilityRegistry registry, IModelManager models,
         IModelPanelService modelPanel, IFilePickerService picker,
-        IAppPaths paths, ISettingsService settings, INotificationService notifications, IAppLogger logger)
+        IAppPaths paths, ISettingsService settings, INotificationService notifications, IAppLogger logger,
+        IDialogService dialogs)
     {
         _watch = watch;
         _registry = registry;
@@ -266,6 +339,7 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
         _paths = paths;
         _settings = settings;
         _notifications = notifications;
+        _dialogs = dialogs;
         _logger = logger;
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         _watch.RulesChanged += OnRulesChanged;
@@ -308,10 +382,16 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
         SelectedWatchModel = ImageModels.FirstOrDefault(c =>
                               string.Equals(c.Id, previousImage ?? WatchModelId, StringComparison.OrdinalIgnoreCase))
                           ?? ImageModels.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedWatchModel));
         SelectedWatchInterpolationModel = InterpolationModels.FirstOrDefault(c =>
                                               string.Equals(c.Id, previousInterpolation ?? WatchInterpolationModelId,
                                                   StringComparison.OrdinalIgnoreCase))
                                           ?? InterpolationModels.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedWatchInterpolationModel));
+        // OP-19: the choice lists were rebuilt with new instances; re-resolve
+        // every rule's edit-draft selections by Id so an expanded editor
+        // does not keep pointing at a detached choice (blank ComboBox).
+        foreach (var rule in Rules) rule.RefreshEditModelChoices();
     }
 
     private void OnModelsChanged(object? sender, EventArgs e)
@@ -410,6 +490,8 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
     [ObservableProperty] private string _ruleName = "Watched folder";
     [ObservableProperty] private string _inputDirectory = "";
     [ObservableProperty] private string _outputDirectory = "";
+    [ObservableProperty] private bool _useInputFolder;
+    [ObservableProperty] private bool _hideGeneratedFiles;
     [ObservableProperty] private bool _includeSubdirectories = true;
     [ObservableProperty] private bool _ignorePreviouslyProcessed = true;
     [ObservableProperty] private bool _enableImmediately = true;
@@ -451,7 +533,9 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
     public async Task InitializeAsync()
     {
         if (_initialized) return;
-        _initialized = true;
+        // OP-03: only mark initialized after every step succeeds, so a
+        // failure leaves the VM retryable on the next visit instead of
+        // silently staying on constructor defaults.
         if (!_registry.IsInitialized) await _registry.InitializeAsync();
         await _models.InitializeAsync();
         RefreshModels();
@@ -459,6 +543,7 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
         SelectedAudioBitrate = AudioBitrates[3];
         LoadFormats();
         await RefreshAsync();
+        _initialized = true;
     }
 
     private void LoadFormats()
@@ -483,11 +568,16 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
     private async Task RefreshAsync()
     {
         if (_disposed) return;
+        // OP-02: generation guard so overlapping refreshes (service events
+        // are fire-and-forget) cannot apply out of order and resurrect a
+        // just-deleted rule or drop a just-added one.
+        var generation = ++_refreshGeneration;
         try
         {
             var rules = await _watch.GetRulesAsync();
             void Apply()
             {
+                if (generation != _refreshGeneration) return;
                 var ordered = rules.OrderBy(r => r.Name).ToList();
                 var targetIds = ordered.Select(r => r.Id).ToHashSet();
                 foreach (var stale in Rules.Where(r => !targetIds.Contains(r.Id)).ToList())
@@ -559,6 +649,8 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
         try
         {
             var (operation, settings) = BuildRuleSettings();
+            settings.HideOutputFiles = HideGeneratedFiles;
+            settings.UseInputFolderAsOutput = UseInputFolder;
             var rule = new WatchFolderRule
             {
                 Name = string.IsNullOrWhiteSpace(RuleName) ? "Watched folder" : RuleName.Trim(),
@@ -567,6 +659,7 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
                 IncludeSubdirectories = IncludeSubdirectories,
                 IgnorePreviouslyProcessed = IgnorePreviouslyProcessed,
                 IsEnabled = EnableImmediately,
+                UseInputFolderAsOutput = UseInputFolder,
                 Operation = operation,
                 Settings = settings
             };
@@ -717,6 +810,30 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
 
     public async Task<bool> UpdateRuleAsync(WatchFolderRule rule)
     {
+        // OP-18: same path validation as AddRuleAsync (and the service's
+        // ValidateRule) before anything is persisted, so blank/nonexistent
+        // or same-folder edits fail in the editor instead of reaching the
+        // watcher. The service remains the backstop.
+        if (string.IsNullOrWhiteSpace(rule.InputDirectory) || !Directory.Exists(rule.InputDirectory))
+        {
+            await SetErrorAsync("Choose an existing input folder.");
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(rule.OutputDirectory) && !rule.UseInputFolderAsOutput)
+        {
+            await SetErrorAsync("Choose an output folder.");
+            return false;
+        }
+
+        if (!rule.UseInputFolderAsOutput && !string.IsNullOrWhiteSpace(rule.OutputDirectory) &&
+            string.Equals(Path.GetFullPath(rule.InputDirectory), Path.GetFullPath(rule.OutputDirectory),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            await SetErrorAsync("The input and output folders must be different to prevent processing loops.");
+            return false;
+        }
+
         try
         {
             await _watch.UpdateAsync(rule);
@@ -734,22 +851,58 @@ public sealed partial class WatchFoldersViewModel : ObservableObject, IDisposabl
 
     public async Task SetEnabledAsync(Guid id, bool enabled)
     {
+        // OP-17: toggles are fire-and-forget from the switch, so rapid
+        // on/off/on sequences could otherwise complete out of order and a
+        // failure revert could undo the latest intent. Serialize calls
+        // per VM and run only the newest intent queued for each rule.
+        int generation;
+        lock (_setEnabledGenerations)
+        {
+            _setEnabledGenerations.TryGetValue(id, out generation);
+            generation++;
+            _setEnabledGenerations[id] = generation;
+        }
+
+        await _setEnabledGate.WaitAsync();
         try
         {
-            await _watch.SetEnabledAsync(id, enabled);
-            StatusMessage = enabled ? "Rule resumed." : "Rule paused.";
-            HasError = false;
+            lock (_setEnabledGenerations)
+            {
+                if (!_setEnabledGenerations.TryGetValue(id, out var latest) || latest != generation)
+                    return;
+            }
+
+            try
+            {
+                await _watch.SetEnabledAsync(id, enabled);
+                StatusMessage = enabled ? "Rule resumed." : "Rule paused.";
+                HasError = false;
+            }
+            catch (Exception ex)
+            {
+                lock (_setEnabledGenerations)
+                {
+                    if (_setEnabledGenerations.TryGetValue(id, out var latest) && latest == generation)
+                        Rules.FirstOrDefault(r => r.Id == id)?.SyncEnabled(!enabled);
+                }
+                await SetErrorAsync(ex.Message);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            var item = Rules.FirstOrDefault(r => r.Id == id);
-            item?.SyncEnabled(!enabled);
-            await SetErrorAsync(ex.Message);
+            _setEnabledGate.Release();
         }
     }
 
     public async Task DeleteAsync(Guid id)
     {
+        // OP-18: confirm like every other destructive delete in the app.
+        var item = Rules.FirstOrDefault(r => r.Id == id);
+        var confirmed = await _dialogs.ConfirmAsync("Delete watch rule?",
+            $"Delete '{item?.Name ?? "this watch rule"}'? Files in the watched folder are not deleted.",
+            "Delete rule", "Cancel", destructive: true);
+        if (!confirmed) return;
+
         try
         {
             await _watch.DeleteAsync(id);

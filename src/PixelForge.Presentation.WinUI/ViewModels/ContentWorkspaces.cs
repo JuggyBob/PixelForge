@@ -17,7 +17,7 @@ public sealed partial class DocumentWorkspaceViewModel : WorkspaceViewModel
 
     public override OperationKind Operation => OperationKind.DocumentConvert;
     public override string CategoryTitle => LocalizationService.T("Documents");
-    public override string CategorySubtitle => "Convert documents locally while preserving structure where the engine allows.";
+    public override string CategorySubtitle => LocalizationService.T("Convert documents locally while preserving structure where the engine allows.");
     public override string CategoryGlyph => "\uE8A5";
 
     [ObservableProperty] private string _title = "";
@@ -62,7 +62,7 @@ public sealed partial class EbookWorkspaceViewModel : WorkspaceViewModel
 
     public override OperationKind Operation => OperationKind.EbookConvert;
     public override string CategoryTitle => LocalizationService.T("E-books");
-    public override string CategorySubtitle => "Convert reflowable e-books, chapters and metadata locally.";
+    public override string CategorySubtitle => LocalizationService.T("Convert reflowable e-books, chapters and metadata locally.");
     public override string CategoryGlyph => "\uE736";
 
     [ObservableProperty] private string _title = "";
@@ -111,7 +111,7 @@ public sealed partial class ArchiveWorkspaceViewModel : WorkspaceViewModel
 
     public override OperationKind Operation => OperationKind.ArchiveConvert;
     public override string CategoryTitle => LocalizationService.T("Archives");
-    public override string CategorySubtitle => "Create, repackage and validate archives with safe path handling.";
+    public override string CategorySubtitle => LocalizationService.T("Create, repackage and validate archives with safe path handling.");
     public override string CategoryGlyph => "\uE8B7";
 
     public IReadOnlyList<Option<ArchiveAction>> Actions { get; } =

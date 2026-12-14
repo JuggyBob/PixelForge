@@ -1,0 +1,56 @@
+{
+  "installedAtUtc": "2026-12-13T17:26:30.8037800Z",
+  "zipSha256": "F22A18F6978160BFBFA0F0BA25670155AD5A7BA00A6CBBDBEE052FD489D7DF48",
+  "files": [
+    {
+      "sizeBytes": 94888448,
+      "name": "avcodec-63.dll",
+      "sha256": "B7B9F8D7D6C3C1058C07F1FBB7BB7934872460AA4120E60C17B51D6922FA23C2"
+    },
+    {
+      "sizeBytes": 4950528,
+      "name": "avdevice-63.dll",
+      "sha256": "E49A9EE08C7C068222C3C3D5EC51E5346D02841E70697B59171A548A6E4ADE58"
+    },
+    {
+      "sizeBytes": 32261120,
+      "name": "avfilter-12.dll",
+      "sha256": "3B1E5D71822384327E5A395B492C0A86D63DAB442BB6A2409AFBC9D20F6AB8F4"
+    },
+    {
+      "sizeBytes": 22988800,
+      "name": "avformat-63.dll",
+      "sha256": "126768D63EA2E997B20C8F030DA3CCD1BAB502FD6A16C3FD1C1CEFC2B8A50466"
+    },
+    {
+      "sizeBytes": 3055616,
+      "name": "avutil-61.dll",
+      "sha256": "23F8D213ED9F8CD8718A4C91BB2A4CF9D4A8FBE22EBDB615C921C213E8F0FC97"
+    },
+    {
+      "sizeBytes": 575488,
+      "name": "ffmpeg.exe",
+      "sha256": "C7B9DB76AC058E9D2986915AB7218A22B28CCB91EF42D834DE67CB3062A0E8FB"
+    },
+    {
+      "sizeBytes": 24662016,
+      "name": "ffplay.exe",
+      "sha256": "930F0A37DAF405633DC4118000F5E1C68082B72D0C7EFADB8473138312CB1011"
+    },
+    {
+      "sizeBytes": 279040,
+      "name": "ffprobe.exe",
+      "sha256": "A11AC6577A73A19F4F9BDE02D4205C7B999B7810CD5ECC215BA32011B1390709"
+    },
+    {
+      "sizeBytes": 754688,
+      "name": "swresample-7.dll",
+      "sha256": "7F8070C5E4601F3A2C59AB0F103166ACA1D681EBD8A4B20A7EEACE30E4A1A0F0"
+    },
+    {
+      "sizeBytes": 2422784,
+      "name": "swscale-10.dll",
+      "sha256": "274B791CC65AB36AAB0CCD47B4905616193FC4D37F1DF1B3744A60EDF174045B"
+    }
+  ]
+}

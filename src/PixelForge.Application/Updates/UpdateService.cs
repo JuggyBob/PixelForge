@@ -21,6 +21,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
     private readonly ILogger<UpdateService> _logger;
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
+    // APP-JOB-20: single-flight gate so concurrent CheckAsync calls cannot
+    // duplicate GitHub requests or interleave cache-file/ETag writes.
+    private readonly SemaphoreSlim _checkGate = new(1, 1);
 
     public UpdateService(ISettingsService settings, IAppPaths paths, ILogger<UpdateService> logger)
         : this(settings, paths, logger, new HttpClient { Timeout = TimeSpan.FromSeconds(15) }, true)
@@ -52,6 +55,20 @@ public sealed class UpdateService : IUpdateService, IDisposable
     public async Task<UpdateCheckResult> CheckAsync(bool includePreReleases,
         CancellationToken cancellationToken = default)
     {
+        await _checkGate.WaitAsync(cancellationToken);
+        try
+        {
+            return await CheckCoreAsync(includePreReleases, cancellationToken);
+        }
+        finally
+        {
+            _checkGate.Release();
+        }
+    }
+
+    private async Task<UpdateCheckResult> CheckCoreAsync(bool includePreReleases,
+        CancellationToken cancellationToken = default)
+    {
         var checkedAt = DateTimeOffset.Now;
         var currentText = CurrentVersion;
         var currentIsInternal = currentText.Contains("-internal", StringComparison.OrdinalIgnoreCase);
@@ -63,41 +80,82 @@ public sealed class UpdateService : IUpdateService, IDisposable
         var etagFile = Path.Combine(_paths.CacheDirectory, "update-release.etag");
         try
         {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            var retriedWithoutEtag = false;
+            while (true)
+            {
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 includePreReleases ? ReleasesApi : LatestReleaseApi);
             request.Headers.UserAgent.ParseAdd(UserAgent);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
             request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
 
-            if (!includePreReleases && File.Exists(etagFile))
+            if (!includePreReleases && !retriedWithoutEtag && File.Exists(etagFile))
             {
                 var etag = (await File.ReadAllTextAsync(etagFile, cancellationToken)).Trim();
                 if (!string.IsNullOrWhiteSpace(etag))
                     request.Headers.TryAddWithoutValidation("If-None-Match", etag);
             }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
 
             if (response.StatusCode == HttpStatusCode.NotModified)
             {
-                if (!File.Exists(cacheFile))
-                    return Failed(currentText, "The cached update response is missing. Try again.",
-                        UpdateCheckOutcome.InvalidMetadata);
-                var cached = await File.ReadAllTextAsync(cacheFile, cancellationToken);
-                var cachedResult = ParseRelease(cached, includePreReleases, current, currentIsInternal);
-                if (cachedResult.Release is null && !cachedResult.SawValidRelease)
-                    return Failed(currentText, "The cached update metadata is no longer usable. Try again.",
-                        UpdateCheckOutcome.InvalidMetadata);
-                await _settings.UpdateAsync(s => s.Updates.LastCheckedAt = checkedAt, cancellationToken);
-                return ResultFor(currentText, cachedResult.Release, checkedAt, currentIsInternal);
+                ReleaseParseResult? cachedResult = null;
+                var cacheFailureMessage = "The cached update response is missing. Try again.";
+                try
+                {
+                    if (File.Exists(cacheFile))
+                    {
+                        var cached = await File.ReadAllTextAsync(cacheFile, cancellationToken);
+                        if (!string.IsNullOrWhiteSpace(cached))
+                        {
+                            var parsedCache = ParseRelease(cached, includePreReleases, current, currentIsInternal);
+                            if (parsedCache is { } validCache && (validCache.Release is not null || validCache.SawValidRelease))
+                                cachedResult = validCache;
+                            else
+                                cacheFailureMessage = "The cached update metadata is no longer usable. Try again.";
+                        }
+                        else
+                        {
+                            cacheFailureMessage = "The cached update metadata is no longer usable. Try again.";
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Cached update response could not be read");
+                    cacheFailureMessage = "The cached update metadata is no longer usable. Try again.";
+                }
+
+                if (cachedResult is not null)
+                {
+                    await _settings.UpdateAsync(s => s.Updates.LastCheckedAt = checkedAt, cancellationToken);
+                    return ResultFor(currentText, cachedResult.Value.Release, checkedAt, currentIsInternal);
+                }
+
+                // Orphan ETag: the server answered Not Modified but there is
+                // no usable cached body to serve. Clear the stored ETag at
+                // load so this cannot loop forever, then retry ONCE without
+                // If-None-Match in this same check.
+                TryDeleteEtagFile(etagFile);
+                _logger.LogWarning("Update check received Not Modified without a usable cached release; cleared stored ETag and {Action}",
+                    retriedWithoutEtag ? "giving up" : "retrying without If-None-Match");
+                if (retriedWithoutEtag)
+                    return Failed(currentText, cacheFailureMessage, UpdateCheckOutcome.InvalidMetadata);
+                retriedWithoutEtag = true;
+                continue;
             }
 
             if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
             {
                 var message = response.Headers.RetryAfter is { } retry
-                    ? $"GitHub rate limit reached. Try again after {retry.Delta?.TotalMinutes:0} minutes."
+                    ? $"GitHub rate limit reached. {FormatRetryAfter(retry)}"
                     : "GitHub rate limit reached. Try again later.";
                 return Failed(currentText, message, UpdateCheckOutcome.RateLimited);
             }
@@ -138,6 +196,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 currentText, parsed.Release?.Version ?? "none", parsed.SawValidRelease,
                 parsed.Release is null ? "no-newer-release" : "available");
             return ResultFor(currentText, parsed.Release, checkedAt, currentIsInternal);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -150,6 +209,18 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 ? "The update check timed out."
                 : "The update service is unavailable. Check your connection and try again.",
                 UpdateCheckOutcome.NetworkUnavailable);
+        }
+    }
+
+    private void TryDeleteEtagFile(string etagFile)
+    {
+        try
+        {
+            if (File.Exists(etagFile)) File.Delete(etagFile);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not delete stored update ETag {Path}", etagFile);
         }
     }
 
@@ -177,13 +248,37 @@ public sealed class UpdateService : IUpdateService, IDisposable
         };
     }
 
+    // APP-JOB-20: failure results carry a real CheckedAt (never 0001-01-01)
+    // for any UI that renders the check time.
     private static UpdateCheckResult Failed(string currentText, string message,
         UpdateCheckOutcome outcome = UpdateCheckOutcome.Failed) => new()
     {
         Outcome = outcome,
         CurrentVersion = currentText,
-        Message = message
+        Message = message,
+        CheckedAt = DateTimeOffset.Now
     };
+
+    // APP-JOB-20: Retry-After has two wire forms. Delta may be null when the
+    // server sent an HTTP-date; format the date (and clamp past deltas at
+    // zero) instead of rendering "after  minutes".
+    private static string FormatRetryAfter(RetryConditionHeaderValue retry)
+    {
+        if (retry.Delta is { } delta)
+        {
+            var minutes = Math.Max(0, (long)Math.Ceiling(delta.TotalMinutes));
+            return minutes == 1 ? "Try again after 1 minute." : $"Try again after {minutes} minutes.";
+        }
+
+        if (retry.Date is { } date)
+        {
+            return date > DateTimeOffset.Now
+                ? $"Try again after {date.ToString("yyyy-MM-dd HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture)}."
+                : "Try again later.";
+        }
+
+        return "Try again later.";
+    }
 
     private static ReleaseParseResult ParseRelease(string json, bool includePreReleases,
         SemanticVersion current, bool currentIsInternal)
@@ -316,5 +411,6 @@ public sealed class UpdateService : IUpdateService, IDisposable
     public void Dispose()
     {
         if (_ownsHttpClient) _http.Dispose();
+        _checkGate.Dispose();
     }
 }

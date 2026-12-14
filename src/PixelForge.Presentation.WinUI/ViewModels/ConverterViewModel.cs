@@ -35,7 +35,10 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
     private bool _queueing;
     private bool _disposed;
 
-    public ConverterViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFilePickerService filePicker,
+        [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _useInputFolder;
+
+public ConverterViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFilePickerService filePicker,
         IJobService jobs, IThumbnailService thumbnails, IDialogService dialogs, INotificationService notifications,
         ISettingsService settings, IAppPaths paths, INavigationService navigation, IAppLogger logger,
         IFolderScanner scanner, ConverterStagingSession session)
@@ -114,9 +117,9 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isLoading = true;
     [ObservableProperty] private bool _canAddToQueue;
     [ObservableProperty] private bool _hasStagedFiles;
-    [ObservableProperty] private string _engineStatus = "Starting local engines…";
+    [ObservableProperty] private string _engineStatus = Loc.T("Starting local engines…");
     [ObservableProperty] private string _categorySummary = "";
-    [ObservableProperty] private string _selectionHint = "Import files to begin";
+    [ObservableProperty] private string _selectionHint = Loc.T("Import files to begin");
     [ObservableProperty] private bool _isScanningFolder;
     [ObservableProperty] private bool _scanSubfolders = true;
     [ObservableProperty] private bool _hasScanSummary;
@@ -160,12 +163,20 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
     private void LoadFormats(bool force = false)
     {
         if (_session.FormatsLoaded && !force) return;
-        Image.LoadFormats(_settings.Settings.Converter.ImageFormatId);
-        Audio.LoadFormats(_settings.Settings.Converter.AudioFormatId);
-        Video.LoadFormats(_settings.Settings.Converter.VideoContainerId);
-        Documents.LoadFormats("pdf");
-        Ebooks.LoadFormats("epub");
-        Archives.LoadFormats("zip");
+        // CAI-20: a forced reload (capabilities changed) must preserve each
+        // workspace's current format pick instead of resetting to defaults.
+        var imageFormatId = Image.SelectedFormat?.Id ?? _settings.Settings.Converter.ImageFormatId;
+        var audioFormatId = Audio.SelectedFormat?.Id ?? _settings.Settings.Converter.AudioFormatId;
+        var videoFormatId = Video.SelectedFormat?.Id ?? _settings.Settings.Converter.VideoContainerId;
+        var documentFormatId = Documents.SelectedFormat?.Id ?? "pdf";
+        var ebookFormatId = Ebooks.SelectedFormat?.Id ?? "epub";
+        var archiveFormatId = Archives.SelectedFormat?.Id ?? "zip";
+        Image.LoadFormats(imageFormatId);
+        Audio.LoadFormats(audioFormatId);
+        Video.LoadFormats(videoFormatId);
+        Documents.LoadFormats(documentFormatId);
+        Ebooks.LoadFormats(ebookFormatId);
+        Archives.LoadFormats(archiveFormatId);
         _session.FormatsLoaded = true;
     }
 
@@ -361,20 +372,24 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
         if (!_registry.IsInitialized) await InitializeAsync(category);
         SelectCategory(category);
         var workspace = _session.WorkspaceFor(category);
+        // CAI-21: honor the ScanSubfolders toggle (like ScanFolderAsync) and
+        // keep each file's RelativeDirectory so folder structure survives.
         var result = await _scanner.ScanAsync(new FolderScanRequest
         {
             FolderPath = Path.GetFullPath(path),
-            Recursive = true,
-            PreserveFolderStructure = true,
+            Recursive = ScanSubfolders,
+            PreserveFolderStructure = ScanSubfolders,
             TargetCategory = category,
             ExcludeDirectory = workspace.OutputDirectory
         });
-        var files = result.IncludedFiles
-            .Where(f => f.Info is not null)
-            .Select(f => f.Path)
-            .ToList();
-        if (files.Count > 0)
-            await AddFilesAsync(files, category);
+        foreach (var file in result.IncludedFiles)
+        {
+            if (file.Info is null) continue;
+            workspace.AddFile(file.Info, _thumbnails, relativeDirectory: file.RelativeDirectory);
+        }
+
+        UpdateSummary();
+        ScheduleValidation();
     }
 
     [RelayCommand]
@@ -620,6 +635,14 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
                 var fileCount = workspace.Files.Count;
                 try
                 {
+                    request.Settings.HideOutputFiles = HideGeneratedFiles;
+                    // Same-folder is the general-destination fallback: a
+                    // per-format folder set for this workspace's format
+                    // (already resolved into Settings.OutputDirectory) wins.
+                    var formatDirectory = workspace.FormatOutputOptions.FirstOrDefault(o =>
+                        string.Equals(o.Id, workspace.SelectedFormat?.Id, StringComparison.OrdinalIgnoreCase))?.Directory;
+                    request.Settings.UseInputFolderAsOutput = UseInputFolder &&
+                        string.IsNullOrWhiteSpace(formatDirectory);
                     await _jobs.EnqueueAsync(request);
                     queued.Add(workspace);
                     queuedFiles += fileCount;
@@ -689,15 +712,20 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
         }
 
         LoadFormats(force: true);
-        EngineStatus = "Engines ready · local processing";
+        // CAI-20: localized status + engine readiness + revalidation for the
+        // rebuilt format lists (never a raw English literal).
+        IsEngineReady = _registry.Engines.Any(e => e.EngineId == EngineIds.Images && e.IsAvailable);
+        UpdateEngineStatus();
         UpdateSummary();
+        ScheduleValidation();
     }
 
     private void ScheduleValidation()
     {
         if (!_initialized) return;
+        // CAI-17: cancel only. Disposing a CTS whose token an in-flight
+        // validation still holds risks ObjectDisposedException.
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _validationCts = new CancellationTokenSource();
         var token = _validationCts.Token;
         _ = ValidateAfterDelayAsync(token);
@@ -705,11 +733,13 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
 
     private async Task ValidateAfterDelayAsync(CancellationToken cancellationToken)
     {
+        // Capture the instance before any await so the finally block clears
+        // this workspace's flag even if the category changes meanwhile.
+        var workspace = CurrentWorkspace;
         try
         {
             await Task.Delay(300, cancellationToken);
             if (cancellationToken.IsCancellationRequested) return;
-            var workspace = CurrentWorkspace;
             if (!workspace.HasFiles)
             {
                 workspace.SetValidation(null);
@@ -733,8 +763,13 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            if (ReferenceEquals(CurrentWorkspace, CurrentWorkspace))
-                CurrentWorkspace.IsValidating = false;
+            // Clear only the captured workspace, and only when this run's
+            // token is still the current one: a superseded run must not
+            // clear the newer run's spinner (CAI-17). When this run was
+            // superseded by a category switch, CurrentWorkspace is a
+            // different instance whose own validation may still be in flight.
+            if (_validationCts is not null && cancellationToken == _validationCts.Token)
+                workspace.IsValidating = false;
         }
     }
 
@@ -797,6 +832,5 @@ public sealed partial class ConverterViewModel : ObservableObject, IDisposable
         _registry.CapabilitiesChanged -= OnCapabilitiesChanged;
         _session.Changed -= OnStagingChanged;
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
     }
 }

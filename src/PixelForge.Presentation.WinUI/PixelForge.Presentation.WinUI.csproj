@@ -23,6 +23,7 @@
     <ProjectReference Include="..\PixelForge.Engines.FFmpeg\PixelForge.Engines.FFmpeg.csproj" />
     <ProjectReference Include="..\PixelForge.Engines.Upscaling\PixelForge.Engines.Upscaling.csproj" />
     <ProjectReference Include="..\PixelForge.Composition\PixelForge.Composition.csproj" />
+    <ProjectReference Include="..\PixelForge.Cli\PixelForge.Cli.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" />
@@ -73,5 +74,21 @@
           DestinationFiles="@(_WinUIXbf->'$(PublishDir)%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(_WinUIAppPri)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!--
+    IMG-09: the model-validation subprocess host (PixelForge.Cli) must ship
+    in cli\ next to the app for dev/direct builds too; release publishing
+    copies its own published cli\ folder and sets PublishDir, which skips
+    this copy. The bare-filename fallback that matched this apphost was
+    removed from the resolver (it single-instance-exits with no verdict).
+  -->
+  <Target Name="CopyCliValidationHost" AfterTargets="Build">
+    <!-- Cli output lands in bin\$(Configuration)\... for platform-less builds and bin\x64\$(Configuration)\... for x64 builds; copy from whichever exists. -->
+    <Exec Condition="Exists('..\PixelForge.Cli\bin\$(Configuration)\net10.0\win-x64\pixelforge.exe')"
+          Command="robocopy &quot;..\PixelForge.Cli\bin\$(Configuration)\net10.0\win-x64&quot; &quot;$(OutDir)cli&quot; /E /NFL /NDL /NJH /NJS /NP /XF *.pdb" IgnoreExitCode="true" />
+    <Exec Condition="Exists('..\PixelForge.Cli\bin\x64\$(Configuration)\net10.0\win-x64\pixelforge.exe')"
+          Command="robocopy &quot;..\PixelForge.Cli\bin\x64\$(Configuration)\net10.0\win-x64&quot; &quot;$(OutDir)cli&quot; /E /NFL /NDL /NJH /NJS /NP /XF *.pdb" IgnoreExitCode="true" />
+    <Error Condition="!Exists('$(OutDir)cli\pixelforge.exe')" Text="CopyCliValidationHost: pixelforge.exe was not copied to $(OutDir)cli; the model-validation subprocess host would be missing." />
   </Target>
 </Project>

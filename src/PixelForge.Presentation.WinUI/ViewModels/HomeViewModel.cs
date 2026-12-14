@@ -26,6 +26,8 @@ public sealed partial class HomeViewModel : ObservableObject, IDisposable
     private readonly IAppLogger _logger;
     private readonly DispatcherQueue _dispatcher;
     private bool _refreshingHistory;
+    private bool _recentRefreshPending;
+    private bool _dropInProgress;
     private bool _disposed;
 
     [ObservableProperty] private ObservableCollection<RecentItemViewModel> _recent = [];
@@ -97,18 +99,34 @@ public sealed partial class HomeViewModel : ObservableObject, IDisposable
 
     private async Task LoadRecentAsync()
     {
-        if (_refreshingHistory) return;
+        // OP-13: a refresh requested while one is in flight is queued
+        // (dirty flag) and replayed when the current load finishes,
+        // instead of being dropped - a job completing mid-load must
+        // still appear in Recent.
+        if (_refreshingHistory)
+        {
+            _recentRefreshPending = true;
+            return;
+        }
+
         _refreshingHistory = true;
         try
         {
-            var entries = await _history.GetRecentAsync(8);
-            var items = entries.Select(e => new RecentItemViewModel(e, _navigation, _dialogs)).ToList();
-            Recent = new ObservableCollection<RecentItemViewModel>(items);
-            HasRecentFiles = items.Count > 0;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning("Recent history could not be loaded: {Message}", ex.Message);
+            do
+            {
+                _recentRefreshPending = false;
+                try
+                {
+                    var entries = await _history.GetRecentAsync(8);
+                    var items = entries.Select(e => new RecentItemViewModel(e, _navigation, _dialogs)).ToList();
+                    Recent = new ObservableCollection<RecentItemViewModel>(items);
+                    HasRecentFiles = items.Count > 0;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Recent history could not be loaded: {Message}", ex.Message);
+                }
+            } while (_recentRefreshPending && !_disposed);
         }
         finally
         {
@@ -210,6 +228,22 @@ public sealed partial class HomeViewModel : ObservableObject, IDisposable
     }
 
     public async Task HandleDroppedPathsAsync(IReadOnlyList<string> paths)
+    {
+        // OP-13: OnDrop calls this directly, bypassing BrowseCommand's
+        // reentrancy guard, so overlapping drops could inspect twice.
+        if (_dropInProgress) return;
+        _dropInProgress = true;
+        try
+        {
+            await HandleDroppedPathsCoreAsync(paths);
+        }
+        finally
+        {
+            _dropInProgress = false;
+        }
+    }
+
+    private async Task HandleDroppedPathsCoreAsync(IReadOnlyList<string> paths)
     {
         if (paths.Count == 0) return;
         var folders = paths.Where(Directory.Exists).ToList();
@@ -418,7 +452,8 @@ public sealed partial class RecentItemViewModel : ObservableObject
         _ => "\uE8AB"
     };
 
-    public bool CanCompare => _entry.Operation is OperationKind.UpscaleAi or OperationKind.UpscaleTraditional
+    // OP-15: same eligible set as History/Queue (includes ImageProcess).
+    public bool CanCompare => _entry.Operation is OperationKind.UpscaleAi or OperationKind.UpscaleTraditional or OperationKind.ImageProcess
                               && _entry.InputPath is not null && _entry.OutputPath is not null;
 
     public void RefreshLocalization() => OnPropertyChanged(string.Empty);
@@ -439,6 +474,13 @@ public sealed partial class RecentItemViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(_entry.OutputPath) || !File.Exists(_entry.OutputPath))
         {
             await _dialogs.ShowErrorAsync("File not available", "The output file no longer exists at its recorded location.");
+            return;
+        }
+
+        if (!Services.SafeFileOpen.IsSafeToOpenFile(_entry.OutputPath))
+        {
+            // X-01: never shell-execute executable/script files named by history data.
+            await _dialogs.ShowErrorAsync("Could not open the file", "The file could not be opened by its associated application.");
             return;
         }
 
@@ -468,7 +510,14 @@ public sealed partial class RecentItemViewModel : ObservableObject
             return;
         }
 
-        Process.Start(new ProcessStartInfo { FileName = folder, UseShellExecute = true });
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = folder, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            await _dialogs.ShowErrorAsync("Could not open the folder", "The folder could not be opened by its associated application.", ex.Message);
+        }
     }
 
     [RelayCommand]

@@ -48,10 +48,11 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
         {
             if (_initialized) return;
             Directory.CreateDirectory(RuntimeDirectory);
+            await ReconcileRuntimeDirectoryAsync(cancellationToken);
             var installed = new List<InstalledLlamaCppRuntime>();
             foreach (var descriptor in LlamaCppRuntimeCatalog.All)
             {
-                var runtime = Inspect(descriptor);
+                var runtime = await InspectAsync(descriptor, null, cancellationToken);
                 if (runtime is not null) installed.Add(runtime);
             }
             lock (_lock)
@@ -152,6 +153,11 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
             });
             Directory.CreateDirectory(tempExtract);
             await Task.Run(() => SafeExtractZip(tempZip, tempExtract), cancellationToken);
+            // SDR-07: write the integrity manifest BEFORE smoke-executing
+            // any extracted binary, so files a binary drops during its
+            // first run are never enrolled as trusted.
+            await RuntimeIntegrityManifest.WriteAsync(tempExtract, cancellationToken);
+
             var validation = await ValidateDirectoryAsync(descriptor, tempExtract, cancellationToken);
             if (!validation.IsValid)
             {
@@ -167,9 +173,17 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
             InstallDirectoryTransactional(tempExtract, finalDirectory);
             tempExtract = null;
 
-            var installed = Inspect(descriptor, hash);
-            if (installed is null)
-                return new LlamaCppDownloadResult { Success = false, Error = "The llama.cpp runtime could not be validated after installation." };
+            var installed = await InspectAsync(descriptor, hash, cancellationToken);
+            if (installed is null || !installed.IsValid)
+            {
+                _logger.LogWarning("Installed llama.cpp runtime {Runtime} failed post-install manifest verification: {Error}", descriptor.Id, installed?.ValidationError);
+                return new LlamaCppDownloadResult
+                {
+                    Success = false,
+                    Error = "The llama.cpp runtime could not be validated after installation.",
+                    Details = installed?.ValidationError
+                };
+            }
 
             lock (_lock)
             {
@@ -199,6 +213,8 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
             if (!preservePartial)
             {
                 try { if (tempZip is not null && File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                // B10: do not leave orphaned resume metadata for a failed download.
+                try { if (tempZip is not null && File.Exists(tempZip + ".resume.json")) File.Delete(tempZip + ".resume.json"); } catch { }
                 try { if (tempExtract is not null && Directory.Exists(tempExtract)) Directory.Delete(tempExtract, true); } catch { }
             }
             _gate.Release();
@@ -221,14 +237,34 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
                 return null;
             }
 
-            var validation = await ValidateDirectoryAsync(descriptor, directory, cancellationToken);
+            // Never execute an unverified binary: verify the install manifest
+            // before the --version smoke test touches an installed directory.
+            // A missing manifest (pre-manifest legacy install) is untrusted
+            // and surfaces as IsValid=false so callers offer reinstall/repair.
+            var (manifestOk, manifestError) = await RuntimeIntegrityManifest.VerifyAsync(directory, cancellationToken);
+            var validation = manifestOk
+                ? await ValidateDirectoryAsync(descriptor, directory, cancellationToken)
+                : new InstalledLlamaCppRuntime
+                {
+                    Descriptor = descriptor,
+                    InstallDirectory = directory,
+                    ExecutablePath = Path.Combine(directory, descriptor.ExecutableRelativePath.Replace('/', Path.DirectorySeparatorChar)),
+                    SizeBytes = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                        .Sum(path => new FileInfo(path).Length),
+                    ActualSha256 = descriptor.Sha256,
+                    InstalledAt = Directory.GetCreationTime(directory),
+                    IsValid = false,
+                    ValidationError = manifestError
+                };
             lock (_lock)
             {
                 _installed.RemoveAll(r => string.Equals(r.Descriptor.Id, runtimeId, StringComparison.OrdinalIgnoreCase));
-                if (validation.IsValid) _installed.Add(validation);
+                // Keep invalid entries listed for diagnostics/repair UI;
+                // GetInstalled still only returns IsValid runtimes.
+                _installed.Add(validation);
             }
             RuntimesChanged?.Invoke(this, EventArgs.Empty);
-            return validation.IsValid ? validation : validation;
+            return validation;
         }
         finally
         {
@@ -261,7 +297,8 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
         }
     }
 
-    private InstalledLlamaCppRuntime? Inspect(LlamaCppRuntimeDescriptor descriptor, string? sha256 = null)
+    private async Task<InstalledLlamaCppRuntime?> InspectAsync(LlamaCppRuntimeDescriptor descriptor, string? sha256,
+        CancellationToken cancellationToken)
     {
         var directory = Path.Combine(RuntimeDirectory, descriptor.InstallDirectoryName);
         if (!Directory.Exists(directory)) return null;
@@ -270,6 +307,15 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
         if (descriptor.RequiredRelativePaths.Any(path =>
                 !File.Exists(Path.Combine(directory, path.Replace('/', Path.DirectorySeparatorChar)))))
             return null;
+
+        // Presence alone never marks a runtime valid: every executable/DLL
+        // must match the manifest recorded at install. A missing manifest
+        // (pre-manifest legacy install) is untrusted and surfaces as
+        // IsValid=false so the UI offers the download/repair flow, which
+        // re-downloads the hash-pinned ZIP and writes a fresh manifest.
+        var (manifestOk, manifestError, manifestMigrated) = await RuntimeIntegrityManifest.VerifyOrMigrateLegacyAsync(directory, cancellationToken);
+        if (manifestMigrated)
+            _logger.LogWarning("Runtime integrity manifest for {Directory} was migrated to full payload coverage (legacy install)", directory);
         return new InstalledLlamaCppRuntime
         {
             Descriptor = descriptor,
@@ -279,10 +325,14 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
                 .Sum(path => new FileInfo(path).Length),
             ActualSha256 = sha256 ?? descriptor.Sha256,
             InstalledAt = Directory.GetCreationTime(directory),
-            IsValid = true
+            IsValid = manifestOk,
+            ValidationError = manifestOk ? null : manifestError
         };
     }
 
+    // --version smoke test only. Callers must first establish trust in the
+    // bytes: the catalog-pinned ZIP hash (fresh extract during install) or
+    // the runtime integrity manifest (ValidateAsync on an installed dir).
     private async Task<InstalledLlamaCppRuntime> ValidateDirectoryAsync(LlamaCppRuntimeDescriptor descriptor,
         string directory, CancellationToken cancellationToken)
     {
@@ -333,15 +383,92 @@ public sealed class LlamaCppRuntimeManager : ILlamaCppRuntimeManager
     {
         using var archive = ZipFile.OpenRead(zipPath);
         var root = Path.GetFullPath(destination) + Path.DirectorySeparatorChar;
+        // SDR-08: bound entry count + expanded size so a compromised
+        // update zip cannot fill the disk before checksums matter.
+        var entryCount = 0;
+        long totalExpanded = 0;
+        const int maxEntries = 100_000;
+        const long maxExpandedBytes = 2L * 1024 * 1024 * 1024;
         foreach (var entry in archive.Entries)
         {
             if (string.IsNullOrWhiteSpace(entry.FullName)) continue;
+            entryCount++;
+            if (entryCount > maxEntries)
+                throw new InvalidDataException("The runtime archive exceeds safety limits (too many entries).");
+            if (entry.Length > maxExpandedBytes - totalExpanded)
+                throw new InvalidDataException("The runtime archive exceeds safety limits (expanded size).");
+            totalExpanded += entry.Length;
             var target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
             if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(target, Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The runtime archive contains an unsafe path.");
         }
         archive.ExtractToDirectory(destination, overwriteFiles: true);
+    }
+
+    // SDR-20: startup reconciliation under the gate (no download/install
+    // can be in flight). Restores a manifest-valid .backup when the
+    // destination is missing (crash between the transactional moves),
+    // deletes stale .backup copies when the destination exists, and sweeps
+    // .extract staging directories and .download.zip partials.
+    private async Task ReconcileRuntimeDirectoryAsync(CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(RuntimeDirectory)) return;
+
+        foreach (var directory in Directory.GetDirectories(RuntimeDirectory))
+        {
+            var name = Path.GetFileName(directory);
+            if (name.EndsWith(".extract", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Sweeping stale Llama runtime staging directory {Path}", directory);
+                TryDeleteDirectory(directory);
+            }
+            else if (name.EndsWith(".backup", StringComparison.OrdinalIgnoreCase))
+            {
+                var destination = directory[..^".backup".Length];
+                if (Directory.Exists(destination))
+                {
+                    _logger.LogInformation("Sweeping stale Llama runtime backup {Path}", directory);
+                    TryDeleteDirectory(directory);
+                }
+                else
+                {
+                    var (ok, error) = await RuntimeIntegrityManifest.VerifyAsync(directory, cancellationToken);
+                    if (ok)
+                    {
+                        Directory.Move(directory, destination);
+                        _logger.LogWarning("Restored Llama runtime backup {Backup} to {Destination} after an interrupted install", directory, destination);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Llama runtime backup {Backup} was not restored because it failed integrity verification: {Error}",
+                            directory, error);
+                    }
+                }
+            }
+        }
+
+        foreach (var file in Directory.GetFiles(RuntimeDirectory))
+        {
+            var name = Path.GetFileName(file);
+            if (name.EndsWith(".download.zip", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".download.zip.resume.json", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Sweeping stale Llama runtime download partial {Path}", file);
+                TryDeleteFile(file);
+            }
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
     private static void InstallDirectoryTransactional(string staging, string destination)

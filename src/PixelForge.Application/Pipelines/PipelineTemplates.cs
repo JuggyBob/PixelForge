@@ -67,6 +67,31 @@ public static class PipelineTemplates
         },
         new()
         {
+            Id = "image-generate-upscale",
+            NameKey = "Generate and upscale images",
+            DescriptionKey = "Generate images from a prompt, then enlarge them four times with AI.",
+            IconGlyph = "\uE8A3",
+            InputType = PipelineMediaType.Image,
+            Steps =
+            [
+                new(PipelineActionIds.ImageGenerate, settings =>
+                {
+                    var generation = (ImageGenerationSettings)settings;
+                    generation.Prompt = "A cozy cabin in snowy mountains at dusk, warm light in windows, cinematic";
+                    generation.BatchCount = 4;
+                }),
+                new(PipelineActionIds.ImageUpscale, settings =>
+                {
+                    var upscale = (UpscaleSettings)settings;
+                    upscale.Method = UpscaleMethod.Ai;
+                    upscale.ModelId = "realesrgan-x4plus";
+                    upscale.ScaleFactor = 4;
+                    upscale.OutputFormatId = "png";
+                })
+            ]
+        },
+        new()
+        {
             Id = "video-compress",
             NameKey = "Compress video",
             DescriptionKey = "Create a smaller H.264 MP4 with balanced quality.",
@@ -169,6 +194,15 @@ public static class PipelineTemplates
         var input = definition.InputNode!;
         var output = definition.OutputNode!;
 
+        // Source-first templates (e.g. Generate and upscale, whose first
+        // step generates its own inputs) get no Input node: the graph
+        // starts at the source action. The editor can still add and
+        // connect an Input node manually when a graph needs both
+        // generated and on-disk inputs.
+        var sourceFirst = template.Steps.Count > 0 &&
+                          PipelineActionRegistry.Find(template.Steps[0].ActionId)?.IsSource == true;
+        if (sourceFirst) definition.Nodes.Remove(input);
+
         var x = input.X + 340;
         foreach (var step in template.Steps)
         {
@@ -191,7 +225,8 @@ public static class PipelineTemplates
         output.X = x;
         output.Y = input.Y;
         definition.Connections.Clear();
-        var sequence = new List<PipelineNodeDefinition> { input };
+        var sequence = new List<PipelineNodeDefinition>();
+        if (!sourceFirst) sequence.Add(input);
         sequence.AddRange(definition.Nodes.Where(n => n.Kind == PipelineNodeKind.Action)
             .OrderBy(n => n.X));
         sequence.Add(output);

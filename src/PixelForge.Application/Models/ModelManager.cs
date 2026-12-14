@@ -30,6 +30,13 @@ public sealed class ModelManager : IModelManager
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
     private readonly SemaphoreSlim _indexGate = new(1, 1);
+    private readonly SemaphoreSlim _resolveGate = new(1, 1);
+    // Model ids whose on-disk bytes were SHA-256-verified during this process
+    // by ResolveModelPathAsync itself. Guarded by _lock.
+    private readonly HashSet<string> _resolveVerified = new(StringComparer.OrdinalIgnoreCase);
+// SDR-10 residual: no size+mtime fingerprint fast path - every resolve
+    // re-hashes the file in full, so a same-size swap (even with the mtime
+    // restored) is always detected.
     private Task? _initializationTask;
     private bool _initialized;
     private string _modelDirectory = "";
@@ -81,6 +88,7 @@ public sealed class ModelManager : IModelManager
             }
 
             await _ncnn.InitializeAsync(cancellationToken);
+            await ReconcileModelDirectoryAsync(cancellationToken);
             await ReloadAsync(cancellationToken);
             _initialized = true;
         }
@@ -247,6 +255,8 @@ public sealed class ModelManager : IModelManager
             if (temp is not null && !preservePartial)
             {
                 try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                // B10: do not leave orphaned resume metadata for a failed download.
+                try { if (File.Exists(temp + ".resume.json")) File.Delete(temp + ".resume.json"); } catch { }
             }
 
             _downloadGate.Release();
@@ -359,16 +369,25 @@ public sealed class ModelManager : IModelManager
         }
     }
 
-    public Task DiscardPartialAsync(string modelId, CancellationToken cancellationToken = default)
+    // SDR-16: take the download gate so a discard can never delete the
+    // .download/.resume files out from under an active gated download.
+    public async Task DiscardPartialAsync(string modelId, CancellationToken cancellationToken = default)
     {
         var descriptor = ModelCatalog.Find(modelId);
-        if (descriptor is null) return Task.CompletedTask;
-        var finalPath = Path.Combine(_modelDirectory, descriptor.FileName);
-        foreach (var path in new[] { finalPath + ".download", finalPath + ".download.resume.json" })
+        if (descriptor is null) return;
+        await _downloadGate.WaitAsync(cancellationToken);
+        try
         {
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
+            var finalPath = Path.Combine(_modelDirectory, descriptor.FileName);
+            foreach (var path in new[] { finalPath + ".download", finalPath + ".download.resume.json" })
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+            }
         }
-        return Task.CompletedTask;
+        finally
+        {
+            _downloadGate.Release();
+        }
     }
 
     public bool HasPartialDownload(string modelId)
@@ -405,7 +424,10 @@ public sealed class ModelManager : IModelManager
             }
 
             lock (_lock)
+            {
                 _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, modelId, StringComparison.OrdinalIgnoreCase));
+                _resolveVerified.Remove(modelId);
+            }
             await SaveIndexAsync(cancellationToken);
             ModelsChanged?.Invoke(this, EventArgs.Empty);
             return true;
@@ -490,12 +512,93 @@ public sealed class ModelManager : IModelManager
         return installed;
     }
 
-    public Task<string?> ResolveModelPathAsync(string modelId, CancellationToken cancellationToken = default)
+    public async Task<string?> ResolveModelPathAsync(string modelId, CancellationToken cancellationToken = default)
     {
         var installed = GetInstalled(modelId);
-        if (installed is { IsValid: true } && File.Exists(installed.FilePath))
-            return Task.FromResult<string?>(installed.FilePath);
-        return Task.FromResult<string?>(null);
+        if (installed is not { IsValid: true } || !File.Exists(installed.FilePath))
+            return null;
+        if (installed.Descriptor.Backend == ModelBackendKind.NcnnVulkan)
+        {
+            // SDR-01: re-verify the NCNN runtime manifest before handing
+            // out a path that leads to native execution (cached startup
+            // validity alone is not enough).
+            if (installed.Descriptor.RuntimeId is not { } ncnnRuntimeId) return null;
+            var ncnnRuntime = await _ncnn.ValidateAsync(ncnnRuntimeId, cancellationToken);
+            return ncnnRuntime is { IsValid: true } ? installed.FilePath : null;
+        }
+
+        await _resolveGate.WaitAsync(cancellationToken);
+        try
+        {
+            installed = GetInstalled(modelId);
+            if (installed is not { IsValid: true } || !File.Exists(installed.FilePath))
+                return null;
+
+            // A path is never handed out on cached trust alone: EVERY
+            // resolve re-hashes the actual bytes in full (SDR-10 residual -
+            // the old size+mtime fingerprint reuse let a same-size swap
+            // with a restored mtime through).
+            var descriptor = installed.Descriptor;
+            var path = installed.FilePath;
+            long length;
+            string hash;
+            try
+            {
+                var info = new FileInfo(path);
+                length = info.Length;
+                hash = await ComputeSha256Async(path, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not read model file {Path} for verification", path);
+                return null;
+            }
+
+            var sizeMatches = descriptor.FileSizeBytes <= 0 || length == descriptor.FileSizeBytes;
+            // X-09: a downloadable descriptor without a SHA-256 pin can
+            // never prove its bytes at resolve; reject instead of accepting
+            // any hash. Hashless import-only descriptors keep the legacy
+            // size-only acceptance.
+            var hashMatches = (string.IsNullOrWhiteSpace(descriptor.Sha256) && !descriptor.IsDownloadable) ||
+                              string.Equals(hash, descriptor.Sha256, StringComparison.OrdinalIgnoreCase);
+            if (descriptor.IsDownloadable && string.IsNullOrWhiteSpace(descriptor.Sha256))
+                _logger.LogWarning("Model {Model} has a download URL but no SHA-256 pin; refusing to hand out its path", modelId);
+            if (!sizeMatches || !hashMatches)
+            {
+                var rejected = new InstalledModel
+                {
+                    Descriptor = descriptor,
+                    FilePath = path,
+                    ActualSizeBytes = length,
+                    ActualSha256 = hash,
+                    InstalledAt = installed.InstalledAt,
+                    IsValid = false,
+                    ValidationError = sizeMatches
+                        ? "The installed file does not match this model. Install it again."
+                        : "The installed file size does not match this model. Install it again."
+                };
+                lock (_lock)
+                {
+                    _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, modelId, StringComparison.OrdinalIgnoreCase));
+                    _installed.Add(rejected);
+                    _resolveVerified.Remove(modelId);
+                }
+
+                await SaveIndexAsync(cancellationToken);
+                ModelsChanged?.Invoke(this, EventArgs.Empty);
+                return null;
+            }
+
+            lock (_lock)
+            {
+                _resolveVerified.Add(modelId);
+            }
+            return path;
+        }
+        finally
+        {
+            _resolveGate.Release();
+        }
     }
 
     public async Task SetModelDirectoryAsync(string directory, CancellationToken cancellationToken = default)
@@ -514,6 +617,10 @@ public sealed class ModelManager : IModelManager
         try
         {
             Directory.CreateDirectory(_modelDirectory);
+            lock (_lock)
+            {
+                _resolveVerified.Clear();
+            }
             var index = await LoadIndexAsync(cancellationToken);
             var installed = new List<InstalledModel>();
             foreach (var descriptor in ModelCatalog.All)
@@ -536,33 +643,46 @@ public sealed class ModelManager : IModelManager
                 var prior = index.FirstOrDefault(m =>
                     string.Equals(m.Descriptor.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase));
                 var sizeMatches = descriptor.FileSizeBytes <= 0 || length == descriptor.FileSizeBytes;
-                var actualHash = prior?.ActualSha256 ?? "";
-                var isValid = sizeMatches && prior is { IsValid: true };
-                string? validationError = sizeMatches
-                    ? prior?.ValidationError
-                    : "The installed file size does not match this model. Install it again.";
 
-                // A file discovered on disk without index evidence of a
-                // successful catalog verification is hashed before trust. Old
-                // 1.1.0 indexes stored an empty hash and IsValid=true, so an
-                // empty or non-catalog hash always forces re-verification.
-                var requiresHash = prior is null ||
-                                   string.IsNullOrWhiteSpace(prior.ActualSha256) ||
-                                   !string.Equals(prior.ActualSha256, descriptor.Sha256,
-                                       StringComparison.OrdinalIgnoreCase);
-                if (sizeMatches && requiresHash && !string.IsNullOrWhiteSpace(descriptor.Sha256))
+                // Never trust the cached index hash: a same-size replacement
+                // would otherwise keep IsValid=true and be handed to ONNX
+                // Runtime. Every present ONNX file is re-hashed against the
+                // catalog at reload (files are tens to a few hundreds of MB,
+                // hashed sequentially, so this is a bounded startup cost);
+                // ResolveModelPathAsync additionally proves the bytes on
+                // first use in this process. Prior index data is kept only
+                // for metadata (install time, verified shapes when valid).
+                string actualHash = prior?.ActualSha256 ?? "";
+                var isValid = false;
+                string? validationError;
+                if (!sizeMatches)
                 {
-                    actualHash = await ComputeSha256Async(file, cancellationToken);
-                    if (string.Equals(actualHash, descriptor.Sha256, StringComparison.OrdinalIgnoreCase))
+                    validationError = "The installed file size does not match this model. Install it again.";
+                }
+                else if (!string.IsNullOrWhiteSpace(descriptor.Sha256))
+                {
+                    try
                     {
-                        isValid = true;
-                        validationError = null;
+                        actualHash = await ComputeSha256Async(file, cancellationToken);
                     }
-                    else
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        isValid = false;
-                        validationError = "The installed file does not match this model. Install it again.";
+                        _logger.LogWarning(ex, "Could not read model file {Path} for integrity verification", file);
+                        actualHash = "";
                     }
+
+                    isValid = !string.IsNullOrWhiteSpace(actualHash) &&
+                                string.Equals(actualHash, descriptor.Sha256, StringComparison.OrdinalIgnoreCase);
+                    validationError = isValid
+                        ? null
+                        : "The installed file does not match this model. Install it again.";
+                }
+                else
+                {
+                    // No catalog hash to verify against (not currently used by
+                    // the catalog): fall back to prior validation state.
+                    isValid = prior is { IsValid: true };
+                    validationError = prior?.ValidationError;
                 }
 
                 installed.Add(new InstalledModel
@@ -574,9 +694,9 @@ public sealed class ModelManager : IModelManager
                     InstalledAt = prior?.InstalledAt ?? DateTimeOffset.Now,
                     IsValid = isValid,
                     ValidationError = validationError,
-                    VerifiedScaleFactor = prior?.VerifiedScaleFactor,
-                    VerifiedInputShape = prior?.VerifiedInputShape,
-                    VerifiedOutputShape = prior?.VerifiedOutputShape
+                    VerifiedScaleFactor = isValid ? prior?.VerifiedScaleFactor : null,
+                    VerifiedInputShape = isValid ? prior?.VerifiedInputShape : null,
+                    VerifiedOutputShape = isValid ? prior?.VerifiedOutputShape : null
                 });
             }
 
@@ -713,6 +833,74 @@ public sealed class ModelManager : IModelManager
             }
 
             throw;
+        }
+    }
+
+    // SDR-20: startup reconciliation. Restores a catalog-hash-valid
+    // .backup over a missing destination (crash between the transactional
+    // moves), deletes stale .backup copies when the destination exists,
+    // and sweeps .download/.download.resume.json/.import orphans. An
+    // invalid backup is left in place for manual recovery.
+    private async Task ReconcileModelDirectoryAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(_modelDirectory);
+
+        foreach (var file in Directory.GetFiles(_modelDirectory))
+        {
+            var name = Path.GetFileName(file);
+            if (name.EndsWith(".download", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".download.resume.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".import", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Sweeping stale model download artifact {Path}", file);
+                try { File.Delete(file); } catch { }
+            }
+        }
+
+        foreach (var descriptor in ModelCatalog.All)
+        {
+            if (descriptor.Backend == ModelBackendKind.NcnnVulkan) continue;
+            var destination = Path.Combine(_modelDirectory, descriptor.FileName);
+            var backup = destination + ".backup";
+            if (!File.Exists(backup)) continue;
+            if (File.Exists(destination))
+            {
+                _logger.LogInformation("Sweeping stale model backup {Path}", backup);
+                try { File.Delete(backup); } catch { }
+                continue;
+            }
+
+            var backupLength = new FileInfo(backup).Length;
+            if (descriptor.FileSizeBytes > 0 && backupLength != descriptor.FileSizeBytes)
+            {
+                _logger.LogWarning(
+                    "Model backup {Backup} was not restored: size {Length} does not match the catalog size for {Model}",
+                    backup, backupLength, descriptor.Id);
+                continue;
+            }
+
+            string backupHash;
+            try
+            {
+                backupHash = await ComputeSha256Async(backup, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not hash model backup {Backup}", backup);
+                continue;
+            }
+
+            if (string.Equals(backupHash, descriptor.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Move(backup, destination);
+                _logger.LogWarning("Restored model backup {Backup} to {Destination} after an interrupted install", backup, destination);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Model backup {Backup} was not restored: it does not match the catalog SHA-256 for {Model}",
+                    backup, descriptor.Id);
+            }
         }
     }
 

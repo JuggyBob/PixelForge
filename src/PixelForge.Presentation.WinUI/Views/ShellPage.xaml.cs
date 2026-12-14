@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Threading;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Input;
@@ -35,16 +36,32 @@ public sealed partial class ShellPage : Page
     private readonly IModelPanelService _modelPanel;
     private readonly IDownloadActivityService _downloads;
     private readonly IAppLogger _logger;
-    private readonly DispatcherQueue _dispatcher;
+    private DispatcherQueue? _dispatcher;
+
+    // PRE-10: resolved lazily (never assumed from the constructing
+    // thread); falls back to the main window's queue.
+    private DispatcherQueue? UiDispatcher =>
+        _dispatcher ??= DispatcherQueue.GetForCurrentThread() ?? App.MainWindow?.DispatcherQueue;
     private readonly ObservableCollection<NotificationHistoryItem> _notificationHistory = [];
     private readonly ObservableCollection<ActiveJobNotificationItem> _activeNotifications = [];
     private readonly List<AppNotification> _notificationRecords = [];
     private int _unreadNotifications;
     private bool _activeNotificationUpdateQueued;
     private bool _syncingSelection;
+    private int _statusUpdateQueued;
+    private CancellationTokenSource? _lastPageSaveCts;
+    private bool _suppressLastPageSave;
+    private NavigationViewItem? _currentAIImagesChild;
     private bool _initialized;
     private bool _eventsSubscribed;
-    private string[]? _pendingShellActivation;
+    private readonly object _shellActivationGate = new();
+    private readonly Queue<string[]> _pendingShellActivations = new();
+    private readonly Dictionary<string, DateTimeOffset> _recentShellActivationKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TaskCompletionSource<bool> _shellReadyCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task? _shellActivationDrainTask;
+    private bool _shellActivationDraining;
+    private static readonly TimeSpan ShellActivationDeduplicationWindow = TimeSpan.FromSeconds(30);
     private Storyboard? _compactPulse;
     private Storyboard? _indicatorStoryboard;
     private Storyboard? _statusCardStoryboard;
@@ -83,7 +100,7 @@ public sealed partial class ShellPage : Page
         _modelPanel = modelPanel;
         _downloads = downloads;
         _logger = logger;
-        _dispatcher = DispatcherQueue.GetForCurrentThread();
+        AIImagesNav.RegisterPropertyChangedCallback(NavigationViewItem.IsExpandedProperty, OnAIImagesExpandedChanged);
 
         _onboardingSteps.AddRange([
             new OnboardingStep(HomeNav, OnboardingAnchor.Right, "Welcome to PixelForge",
@@ -96,6 +113,8 @@ public sealed partial class ShellPage : Page
                 "Order pages, review recognised text, and export a single DOCX with an optional PDF companion."),
             new OnboardingStep(UpscalerNav, OnboardingAnchor.Right, "Restore and upscale images",
                 "Use traditional resampling or AI models, with provider and compatibility details shown before you queue."),
+            new OnboardingStep(AIImagesNav, OnboardingAnchor.Right, "Generate images locally",
+                "Create images from a prompt with a local sd.cpp runtime and your own models. Download the runtime and add a model to get started."),
             new OnboardingStep(VideoUpscalerNav, OnboardingAnchor.Right, "Sharpen video frame by frame",
                 "Combine AI super-resolution with RIFE interpolation and temporal stability while preserving audio."),
             new OnboardingStep(WatchNav, OnboardingAnchor.Right, "Let folders run themselves",
@@ -111,6 +130,7 @@ public sealed partial class ShellPage : Page
 
         _navigation.Initialize(ContentFrame);
         _navigation.Navigated += OnNavigated;
+        _navigation.NavigationFailed += OnNavigationFailed;
         SubscribeShellEvents();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
@@ -144,13 +164,15 @@ public sealed partial class ShellPage : Page
         SubscribeShellEvents();
         if (_initialized) return;
         _initialized = true;
+        try
+        {
         AddKeyboardAccelerators();
         _sidebarWidth = Math.Clamp(_settings.Settings.Window.SidebarWidth, MinSidebarWidth, MaxSidebarWidth);
         Nav.OpenPaneLength = _sidebarWidth;
         Controls.SidebarResizeCursor.Apply(PaneResizeHandle);
         UpdatePaneResizeHandle();
         var last = _settings.Settings.General.RememberLastPage ? _settings.Settings.General.LastPage : "Home";
-        if (last is not ("Home" or "Converter" or "Pipelines" or "Tools" or "Upscaler" or "Ocr" or "VideoUpscaler" or "Watch" or "Queue" or "History" or "Settings"))
+        if (last is not ("Home" or "Converter" or "Pipelines" or "Tools" or "Upscaler" or "AIImages" or "Ocr" or "VideoUpscaler" or "Watch" or "Queue" or "History" or "Settings"))
             last = "Home";
         NavigateAndSelect(last);
         UpdateStatusCardLayout(animate: false);
@@ -158,10 +180,21 @@ public sealed partial class ShellPage : Page
         UpdateActiveNotifications();
         QueueIndicatorUpdate(animate: false);
         _logger.LogInformation($"Startup: shell ready at {App.StartupClock.Elapsed.TotalMilliseconds:0.0} ms");
-        var pending = _pendingShellActivation;
-        _pendingShellActivation = null;
-        if (pending is not null) _ = HandleShellActivationAsync(pending);
+        // Release queued Explorer/cmdline activations now that the initial
+        // navigation above has run; the drain loop owns their FIFO order.
         if (!_settings.Settings.General.OnboardingCompleted) _ = StartOnboardingAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Shell startup failed; continuing with a partially initialized shell");
+        }
+        finally
+        {
+            // PRE-08: never leave the activation drain hanging on a startup
+            // fault; queued Explorer/cmdline activations must drain instead
+            // of blocking forever behind a completion that never arrives.
+            _shellReadyCompletion.TrySetResult(true);
+        }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -317,13 +350,22 @@ public sealed partial class ShellPage : Page
         _indicatorAnimateRequested |= animate;
         if (_indicatorUpdateQueued) return;
         _indicatorUpdateQueued = true;
-        _dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        var dispatcher = UiDispatcher;
+        if (dispatcher is null)
+        {
+            _indicatorUpdateQueued = false;
+            return;
+        }
+        if (!dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             _indicatorUpdateQueued = false;
             var shouldAnimate = _indicatorAnimateRequested;
             _indicatorAnimateRequested = false;
             UpdateActiveNavIndicator(shouldAnimate);
-        });
+        }))
+        {
+            _indicatorUpdateQueued = false;
+        }
     }
 
     private void UpdateActiveNavIndicator(bool animate, int retry = 0)
@@ -344,7 +386,7 @@ public sealed partial class ShellPage : Page
                 // container is usually realized on the next UI turn.
                 if (retry < 3)
                 {
-                    _dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                    UiDispatcher?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
                         () => UpdateActiveNavIndicator(animate, retry + 1));
                 }
                 else
@@ -353,6 +395,13 @@ public sealed partial class ShellPage : Page
                 }
                 return;
             }
+            // Collapsed-dropdown highlight: when an AI Images child is
+            // selected but the dropdown is closed, the indicator belongs
+            // on the parent item (the child container is hidden).
+            if (!AIImagesNav.IsExpanded &&
+                container.Tag is string areaTag &&
+                areaTag.StartsWith("AIImages:", StringComparison.OrdinalIgnoreCase))
+                container = AIImagesNav;
             if (container.ActualHeight <= 0)
             {
                 ActiveNavIndicator.Visibility = Visibility.Collapsed;
@@ -480,76 +529,529 @@ public sealed partial class ShellPage : Page
         };
         accelerator.Invoked += (_, args) =>
         {
+            // PRE-29: never yank the user off a page mid-edit.
+            if (IsFocusInTextInput()) return;
             NavigateAndSelect(route);
             args.Handled = true;
         };
         KeyboardAccelerators.Add(accelerator);
     }
 
-    private void NavigateAndSelect(string route)
+    private bool IsFocusInTextInput()
     {
-        _navigation.Navigate(route);
-        var item = route switch
+        try
         {
-            "Home" => HomeNav,
-            "Converter" => ConverterNav,
-            "Pipelines" => PipelinesNav,
-            "Tools" => ToolsNav,
-            "Watch" => WatchNav,
-            "Upscaler" => UpscalerNav,
-            "Ocr" => OcrNav,
-            "VideoUpscaler" => VideoUpscalerNav,
-            "Queue" => QueueNav,
-            "History" => HistoryNav,
-            "Settings" => SettingsNav,
-            _ => null
-        };
-        if (item is not null)
+            var focused = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(XamlRoot);
+            return focused is TextBox or RichEditBox or AutoSuggestBox or PasswordBox;
+        }
+        catch
         {
-            _syncingSelection = true;
+            return false;
+        }
+    }
+
+    // Routes with no sidebar item (Models/Compare) intentionally map to
+    // null; callers must clear the stale highlight instead of leaving the
+    // previous page selected (PRE-04).
+    private NavigationViewItem? NavItemForRoute(string route) => route switch
+    {
+        "Home" => HomeNav,
+        "Converter" => ConverterNav,
+        "Pipelines" => PipelinesNav,
+        "Tools" => ToolsNav,
+        "Watch" => WatchNav,
+        "Upscaler" => UpscalerNav,
+        "AIImages" => AIImagesNav,
+        "Ocr" => OcrNav,
+        "VideoUpscaler" => VideoUpscalerNav,
+        "Queue" => QueueNav,
+        "History" => HistoryNav,
+        "Settings" => SettingsNav,
+        _ => null
+    };
+
+    private void HideActiveNavIndicator()
+    {
+        _indicatorStoryboard?.Stop();
+        _indicatorStoryboard = null;
+        ActiveNavIndicator.Visibility = Visibility.Collapsed;
+    }
+
+    private void ClearNavSelection()
+    {
+        _currentAIImagesChild = null;
+        _syncingSelection = true;
+        try
+        {
+            Nav.SelectedItem = null;
+            foreach (var child in AIImagesChildren()) child.IsSelected = false;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        HideActiveNavIndicator();
+    }
+
+    private void RevertSelectionToRoute(string route)
+    {
+        var item = NavItemForRoute(route);
+        if (item is null)
+        {
+            ClearNavSelection();
+            return;
+        }
+        _syncingSelection = true;
+        try
+        {
             Nav.SelectedItem = item;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        QueueIndicatorUpdate(animate: false);
+    }
+
+    private void OnNavigationFailed(object? sender, string failedRoute)
+    {
+        // PRE-32: the frame kept showing the previous page; put the
+        // sidebar highlight back on the route that is actually shown.
+        _logger.LogWarning("Navigation to {Route} failed; reverting selection to {CurrentRoute}",
+            failedRoute, _navigation.CurrentRoute);
+        RevertSelectionToRoute(_navigation.CurrentRoute);
+    }
+
+    private void NavigateAndSelect(string route, object? parameter = null)
+    {
+        // PRE-32: selection only moves when the frame accepted the
+        // navigation; Navigated confirms/syncs afterwards. A rejected or
+        // failed navigation reverts to the route still on screen.
+        var started = _navigation.Navigate(route, parameter);
+        if (!started)
+        {
+            RevertSelectionToRoute(_navigation.CurrentRoute);
+            return;
+        }
+        var item = NavItemForRoute(route);
+        if (item is null)
+        {
+            // PRE-04: Models/Compare have no nav item - clear instead of
+            // leaving the previous page highlighted.
+            ClearNavSelection();
+            return;
+        }
+
+        // PRE-30: finally-guarded sync flag (both call sites).
+        _syncingSelection = true;
+        try
+        {
+            var child = string.Equals(route, "AIImages", StringComparison.OrdinalIgnoreCase)
+                ? AIImagesChildForParameter(parameter)
+                : null;
+            if (child is not null)
+            {
+                // Select the child itself (not parent + child.IsSelected):
+                // Nav.SelectedItem must truthfully point at the visible
+                // sub-page so OnNavigated's keep-child path and the
+                // collapsed/expanded sync below see consistent state.
+                _currentAIImagesChild = child;
+                Nav.SelectedItem = child;
+                child.IsSelected = true;
+            }
+            else
+            {
+                Nav.SelectedItem = item;
+            }
+        }
+        finally
+        {
             _syncingSelection = false;
         }
     }
+
+    private NavigationViewItem? AIImagesChildForParameter(object? parameter) => parameter switch
+    {
+        GenerationMode.Create => AIImagesCreateNav,
+        GenerationMode.Edit => AIImagesEditNav,
+        GenerationMode.Transform => AIImagesTransformNav,
+        GenerationMode.Inpaint => AIImagesInpaintNav,
+        GenerationMode.Extend => AIImagesExtendNav,
+        GenerationMode.Reference => AIImagesReferenceNav,
+        string mode => AIImagesChildForMode(mode),
+        _ => null
+    };
+
+    private NavigationViewItem? AIImagesChildForMode(string? mode) =>
+        mode?.Trim().ToLowerInvariant() switch
+        {
+            "create" => AIImagesCreateNav,
+            "edit" => AIImagesEditNav,
+            "transform" => AIImagesTransformNav,
+            "inpaint" => AIImagesInpaintNav,
+            "extend" => AIImagesExtendNav,
+            "reference" => AIImagesReferenceNav,
+            _ => null
+        };
 
     private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (_syncingSelection) return;
         if (args.SelectedItemContainer?.Tag is string route)
         {
-            _navigation.Navigate(route);
+            var separator = route.IndexOf(':');
+            if (separator > 0)
+            {
+                var targetRoute = route[..separator];
+                var modeName = route[(separator + 1)..];
+                object parameter = Enum.TryParse<GenerationMode>(modeName, ignoreCase: true, out var mode)
+                    ? mode
+                    : modeName;
+                NavigateAndSelect(targetRoute, parameter);
+            }
+            else if (string.Equals(route, "AIImages", StringComparison.OrdinalIgnoreCase))
+            {
+                // Clicking the parent/chevron while already inside an AI
+                // Images sub-page only toggles the dropdown; do not jump
+                // back to Create. CurrentRoute is "AIImages" for every
+                // sub-mode (NavigationService maps the page type only).
+                // The framework may already have moved Nav.SelectedItem to
+                // the parent for this click, so re-assert the
+                // collapsed/expanded state machine instead of returning
+                // with whatever selection the click left behind.
+                if (string.Equals(_navigation.CurrentRoute, "AIImages", StringComparison.OrdinalIgnoreCase))
+                {
+                    SyncAIImagesSelection();
+                    QueueAIImagesSelectionSync();
+                    return;
+                }
+                NavigateAndSelect(route, GenerationMode.Create);
+            }
+            else
+            {
+                _navigation.Navigate(route);
+            }
             QueueIndicatorUpdate(animate: true);
         }
     }
 
-    private async Task<T?> WaitForPageAsync<T>(string route) where T : Page
+    private void OnAIImagesExpandedChanged(DependencyObject sender, DependencyProperty dp)
+    {
+        if (_syncingSelection || _navigation is null) return;
+        if (!string.Equals(_navigation.CurrentRoute, "AIImages", StringComparison.OrdinalIgnoreCase)) return;
+        SyncAIImagesSelection();
+        QueueAIImagesSelectionSync();
+    }
+
+    private NavigationViewItem[] AIImagesChildren() =>
+    [
+        AIImagesCreateNav, AIImagesEditNav, AIImagesTransformNav, AIImagesInpaintNav,
+        AIImagesExtendNav, AIImagesReferenceNav
+    ];
+
+    // The chevron click can raise SelectionChanged after IsExpanded changed
+    // (and vice versa); whichever lands last must not leave the framework
+    // selection contradicting the expanded state. Re-assert once on the
+    // dispatcher after the click has been fully processed. No navigation.
+    private void QueueAIImagesSelectionSync()
+    {
+        UiDispatcher?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (_syncingSelection || _navigation is null) return;
+            if (!string.Equals(_navigation.CurrentRoute, "AIImages", StringComparison.OrdinalIgnoreCase)) return;
+            SyncAIImagesSelection();
+        });
+    }
+
+    // Chevron-only repro: collapsing while a child is selected left framework
+    // selection state (Nav.SelectedItem / hidden child IsSelected) pointing
+    // at the child, so re-expanding painted the wrong row highlighted.
+    // Reassert explicitly: collapsed -> parent selected and child
+    // deselected; expanded -> the tracked current child restored.
+    private void SyncAIImagesSelection(bool scheduleSnap = true)
+    {
+        System.Threading.Interlocked.Increment(ref _indicatorSnapGeneration);
+        _syncingSelection = true;
+        try
+        {
+            if (!AIImagesNav.IsExpanded)
+            {
+                Nav.SelectedItem = AIImagesNav;
+                foreach (var child in AIImagesChildren()) child.IsSelected = false;
+                AIImagesNav.IsSelected = true;
+            }
+            else if (_currentAIImagesChild is not null)
+            {
+                Nav.SelectedItem = _currentAIImagesChild;
+                foreach (var child in AIImagesChildren())
+                    child.IsSelected = ReferenceEquals(child, _currentAIImagesChild);
+                AIImagesNav.IsSelected = false;
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        QueueIndicatorUpdate(animate: true);
+        if (!scheduleSnap) return;
+        // The queued update can coalesce with / run against the pre-collapse
+        // layout (expander animation): the parent's measured height still
+        // includes the collapsing children for a few hundred ms, centring
+        // the indicator far below the parent row. Snap again after the
+        // animation settles (measured: immediate snaps computed
+        // targetY=435 from the stale ~330px height; settled is ~295).
+        _ = SnapIndicatorAfterLayoutAsync();
+    }
+
+    private int _indicatorSnapGeneration;
+
+    private async Task SnapIndicatorAfterLayoutAsync()
+    {
+        var generation = System.Threading.Interlocked.Increment(ref _indicatorSnapGeneration);
+        await Task.Delay(350);
+        // A newer toggle superseded this snap (rapid expand/collapse can
+        // otherwise paint the indicator at a stale row for a frame).
+        if (generation != _indicatorSnapGeneration) return;
+        UiDispatcher?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => UpdateActiveNavIndicator(animate: false));
+    }
+
+    private async Task<T?> WaitForPageAsync<T>(string route, object? parameter = null) where T : Page
     {
         for (var attempt = 0; attempt < 30; attempt++)
         {
             if (ContentFrame.Content is T page) return page;
             await Task.Delay(100);
-            if (ContentFrame.Content is null && attempt == 5) NavigateAndSelect(route);
+            if (ContentFrame.Content is null && attempt == 5) NavigateAndSelect(route, parameter);
         }
         return ContentFrame.Content as T;
     }
 
-    public async Task HandleShellActivationAsync(string[] args)
+    // PRE-17: short budget (~3 s) polling for view-models whose page
+    // ignores the navigation parameter (VideoUpscaler, OCR) or whose import
+    // cannot be expressed as a page import request (Converter folder scan).
+    // Returns false on timeout; callers log+notify a dropped activation
+    // instead of staging into a possibly uninitialized view-model or
+    // blocking the FIFO drain for 15 s per activation.
+    private async Task<bool> WaitForViewModelReadyAsync(Func<bool> isReady, string description)
     {
-        if (!IsLoaded)
+        for (var attempt = 0; attempt < 30; attempt++)
         {
-            _pendingShellActivation = args;
+            if (isReady()) return true;
+            await Task.Delay(100);
+        }
+        _logger.LogWarning($"Timed out (short budget) waiting for {description} initialization before shell activation staging.");
+        return false;
+    }
+
+    private void NotifyDroppedShellActivation(string target, IReadOnlyList<string> paths)
+    {
+        _logger.LogWarning(
+            "Shell activation dropped: {Target} never became ready for {Count} path(s)",
+            target, paths.Count);
+        try
+        {
+            _notifications.Notify("Explorer action could not be staged",
+                $"PixelForge could not finish preparing {target} in time. Open {target} and try the action again.",
+                NotificationSeverity.Warning);
+        }
+        catch
+        {
+            // Notification failures must never break activation handling.
+        }
+    }
+
+    private void TryActivateMainWindow()
+    {
+        var window = App.MainWindow;
+        if (window is null) return;
+        try
+        {
+            var dispatcher = window.DispatcherQueue;
+            if (dispatcher is not null && dispatcher.HasThreadAccess)
+                window.Activate();
+            else
+                dispatcher?.TryEnqueue(() => window.Activate());
+        }
+        catch
+        {
+            // Best-effort window raise.
+        }
+    }
+
+    public Task HandleShellActivationAsync(string[] args)
+    {
+        if (args is null || args.Length == 0) return Task.CompletedTask;
+        var dispatcher = UiDispatcher;
+        if (dispatcher is not null && !dispatcher.HasThreadAccess)
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!dispatcher.TryEnqueue(async () =>
+            {
+                try
+                {
+                    await EnqueueShellActivationAsync(args);
+                    completion.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    completion.TrySetException(ex);
+                }
+            }))
+            {
+                _logger.LogWarning("Shell activation could not be queued to the UI thread and was dropped");
+                return Task.CompletedTask;
+            }
+            return completion.Task;
+        }
+        return EnqueueShellActivationAsync(args);
+    }
+
+    private Task EnqueueShellActivationAsync(string[] args)
+    {
+        var activationKey = BuildShellActivationKey(args);
+        var now = DateTimeOffset.UtcNow;
+        lock (_shellActivationGate)
+        {
+            PruneExpiredShellActivationKeysLocked(now);
+            if (_recentShellActivationKeys.TryGetValue(activationKey, out var seenUntil) && seenUntil > now)
+            {
+                // The same Explorer activation can arrive twice during
+                // startup: once as this instance's command line and once
+                // forwarded over the named pipe by a second instance.
+                // PRE-16: still raise the existing window - a legitimate
+                // repeat within the window must not look like a dead click.
+                _logger.LogInformation($"Duplicate shell activation ignored ({activationKey})");
+                TryActivateMainWindow();
+                return Task.CompletedTask;
+            }
+            _recentShellActivationKeys[activationKey] = now + ShellActivationDeduplicationWindow;
+            _pendingShellActivations.Enqueue(args);
+            if (!_shellActivationDraining)
+            {
+                _shellActivationDraining = true;
+                _shellActivationDrainTask = DrainShellActivationQueueAsync();
+            }
+            return _shellActivationDrainTask ?? Task.CompletedTask;
+        }
+    }
+
+    private void PruneExpiredShellActivationKeysLocked(DateTimeOffset now)
+    {
+        if (_recentShellActivationKeys.Count == 0) return;
+        var expired = _recentShellActivationKeys
+            .Where(pair => pair.Value <= now)
+            .Select(pair => pair.Key)
+            .ToList();
+        foreach (var key in expired)
+            _recentShellActivationKeys.Remove(key);
+    }
+
+    private static string BuildShellActivationKey(string[] args)
+    {
+        try
+        {
+            var offset = args.Length > 0 && string.Equals(args[0], "--shell", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            if (args.Length <= offset)
+                return string.Join("\u001f", args).ToLowerInvariant();
+            var verb = args[offset].TrimStart('-').ToLowerInvariant();
+            var paths = args.Skip(offset + 1)
+                .Select(path =>
+                {
+                    try
+                    {
+                        return Path.GetFullPath(path);
+                    }
+                    catch
+                    {
+                        return path.Trim();
+                    }
+                });
+            return (verb + "\u001f" + string.Join("\u001f", paths)).ToLowerInvariant();
+        }
+        catch
+        {
+            return string.Join("\u001f", args).ToLowerInvariant();
+        }
+    }
+
+    private async Task DrainShellActivationQueueAsync()
+    {
+        while (true)
+        {
+            string[] args;
+            lock (_shellActivationGate)
+            {
+                if (_pendingShellActivations.Count == 0)
+                {
+                    _shellActivationDraining = false;
+                    _shellActivationDrainTask = null;
+                    return;
+                }
+                args = _pendingShellActivations.Dequeue();
+            }
+
+            try
+            {
+                await _shellReadyCompletion.Task;
+                // PRE-17: bounded drain budget. An activation whose staging
+                // exceeds it continues detached (observed + logged) so it
+                // cannot hold the FIFO queue hostage for every later one.
+                var processTask = ProcessShellActivationAsync(args);
+                var winner = await Task.WhenAny(processTask, Task.Delay(TimeSpan.FromSeconds(4)));
+                if (winner != processTask)
+                {
+                    _logger.LogWarning("Shell activation exceeded the drain budget; continuing in the background while queued activations proceed");
+                    _ = ObserveDetachedShellActivationAsync(processTask);
+                }
+                else
+                {
+                    await processTask;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Shell activation failed");
+            }
+        }
+    }
+
+    private async Task ObserveDetachedShellActivationAsync(Task processTask)
+    {
+        try { await processTask; }
+        catch (Exception ex) { _logger.LogError(ex, "Shell activation failed after drain budget exceeded"); }
+    }
+
+    private async Task ProcessShellActivationAsync(string[] args)
+    {
+        var offset = args.Length > 0 && string.Equals(args[0], "--shell", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        if (args.Length <= offset + 1)
+        {
+            // PRE-02: a bare relaunch (no verb/paths) still raises the window.
+            App.MainWindow?.Activate();
             return;
         }
-        var offset = args.Length > 0 && string.Equals(args[0], "--shell", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        if (args.Length <= offset + 1) return;
         var verb = args[offset].TrimStart('-').ToLowerInvariant();
         var paths = args.Skip(offset + 1)
             .Where(p => File.Exists(p) || Directory.Exists(p))
-            .Select(Path.GetFullPath)
+            .Select(p =>
+            {
+                try { return Path.GetFullPath(p); }
+                catch { return p; }
+            })
             .ToList();
-        if (paths.Count == 0) return;
+        if (paths.Count == 0)
+        {
+            App.MainWindow?.Activate();
+            return;
+        }
 
         App.MainWindow?.Activate();
+        // PRE-31: activation-driven navigation must not overwrite the
+        // user's own last page.
+        _suppressLastPageSave = true;
+        try
+        {
         switch (verb)
         {
             case "convert-images":
@@ -568,71 +1070,163 @@ public sealed partial class ShellPage : Page
                     "convert-archives" => MediaCategory.Archive,
                     _ => MediaCategory.Image
                 };
-                NavigateAndSelect("Converter");
-                var converter = await WaitForPageAsync<ConverterPage>("Converter");
-                if (converter is not null)
-                    await converter.ViewModel.AddFilesAsync(paths, category);
+                if (ContentFrame.Content is ConverterPage existingConverter)
+                {
+                    // Already on the page: do not rely on a same-page
+                    // navigation parameter being delivered. Stage directly,
+                    // but only after initialization has completed.
+                    await existingConverter.ViewModel.InitializeAsync(category);
+                    if (!await WaitForViewModelReadyAsync(() => !existingConverter.ViewModel.IsLoading, "Converter"))
+                    {
+                        NotifyDroppedShellActivation("Converter", paths);
+                        return;
+                    }
+                    await existingConverter.ViewModel.AddFilesAsync(paths, category);
+                }
+                else
+                {
+                    // ConverterPage awaits InitializeAsync(request.PreferredCategory)
+                    // and only then AddFilesAsync(..., category) for this parameter
+                    // shape, so staging can no longer be reset by a still-running
+                    // page initialization.
+                    NavigateAndSelect("Converter", new ConverterImportRequest(paths, category));
+                }
                 break;
             }
             case "scan-images-folder":
             case "convert-images-folder":
             {
-                NavigateAndSelect("Converter");
-                var converter = await WaitForPageAsync<ConverterPage>("Converter");
-                if (converter is not null && Directory.Exists(paths[0]))
+                // A folder cannot use ConverterImportRequest (AddFilesAsync
+                // keeps files only), so pass the category the page initializes
+                // with, wait for that initialization, then scan the folder.
+                NavigateAndSelect("Converter", MediaCategory.Image);
+                var converter = await WaitForPageAsync<ConverterPage>("Converter", MediaCategory.Image);
+                if (converter is null)
+                {
+                    NotifyDroppedShellActivation("Converter", paths);
+                }
+                else if (Directory.Exists(paths[0]))
+                {
+                    await converter.ViewModel.InitializeAsync(MediaCategory.Image);
+                    if (!await WaitForViewModelReadyAsync(() => !converter.ViewModel.IsLoading, "Converter"))
+                    {
+                        NotifyDroppedShellActivation("Converter", paths);
+                        return;
+                    }
                     await converter.ViewModel.AddFolderAsCategoryAsync(paths[0], MediaCategory.Image);
+                }
                 break;
             }
             case "upscale-image":
             {
-                NavigateAndSelect("Upscaler");
-                var upscaler = await WaitForPageAsync<UpscalerPage>("Upscaler");
-                if (upscaler is not null)
-                    await upscaler.ViewModel.AddImagesAsync(paths);
+                if (ContentFrame.Content is UpscalerPage existingUpscaler)
+                {
+                    await existingUpscaler.ViewModel.InitializeAsync();
+                    if (!await WaitForViewModelReadyAsync(
+                        () => existingUpscaler.ViewModel.Providers.Count > 0 && !existingUpscaler.ViewModel.IsScanning,
+                        "Upscaler"))
+                    {
+                        NotifyDroppedShellActivation("Upscaler", paths);
+                        return;
+                    }
+                    await existingUpscaler.ViewModel.AddImagesAsync(paths);
+                }
+                else
+                {
+                    // UpscalerPage awaits InitializeAsync(request), which applies
+                    // defaults and only then imports the request files/folder
+                    // branch guarded by IsFolder=false, matching the previous
+                    // direct AddImagesAsync(paths) call after initialization.
+                    NavigateAndSelect("Upscaler", new UpscalerImportRequest(paths[0], false, paths));
+                }
                 break;
             }
             case "upscale-video":
             {
                 NavigateAndSelect("VideoUpscaler");
                 var video = await WaitForPageAsync<VideoUpscalerPage>("VideoUpscaler");
-                if (video is not null)
+                if (video is null)
+                {
+                    NotifyDroppedShellActivation("VideoUpscaler", paths);
+                }
+                else
+                {
+                    await video.ViewModel.InitializeAsync();
+                    if (!await WaitForViewModelReadyAsync(() => video.ViewModel.Providers.Count > 0, "Video upscaler"))
+                    {
+                        NotifyDroppedShellActivation("VideoUpscaler", paths);
+                        return;
+                    }
                     await video.ViewModel.AddVideosAsync(paths);
+                }
                 break;
             }
             case "ocr":
             {
                 NavigateAndSelect("Ocr");
                 var ocr = await WaitForPageAsync<OcrPage>("Ocr");
-                if (ocr is not null)
+                if (ocr is null)
+                {
+                    NotifyDroppedShellActivation("Ocr", paths);
+                }
+                else
+                {
+                    await ocr.ViewModel.InitializeAsync();
+                    if (!await WaitForViewModelReadyAsync(() => ocr.ViewModel.Models.Count > 0, "OCR"))
+                    {
+                        NotifyDroppedShellActivation("Ocr", paths);
+                        return;
+                    }
                     await ocr.ViewModel.AddPathsAsync(paths, allowDuplicates: false);
+                }
                 break;
             }
+        }
+        }
+        finally
+        {
+            _suppressLastPageSave = false;
         }
     }
 
     private void OnNavigated(object? sender, string route)
     {
-        _settings.Settings.General.LastPage = route;
-        var item = route switch
-        {
-            "Home" => HomeNav,
-            "Converter" => ConverterNav,
-            "Pipelines" => PipelinesNav,
-            "Tools" => ToolsNav,
-            "Watch" => WatchNav,
-            "Upscaler" => UpscalerNav,
-            "Ocr" => OcrNav,
-            "VideoUpscaler" => VideoUpscalerNav,
-            "Queue" => QueueNav,
-            "History" => HistoryNav,
-            "Settings" => SettingsNav,
-            _ => null
-        };
+        // PRE-31: persist LastPage with a debounced save, never for
+        // activation-driven navigation (see _suppressLastPageSave) and
+        // never for the item-less Models/Compare routes.
+        ScheduleLastPageSave(route);
+        var item = NavItemForRoute(route);
         if (item is not null)
         {
-            _syncingSelection = true;
-            Nav.SelectedItem = item;
-            _syncingSelection = false;
+            // Preserve an already-selected AI Images child (set by
+            // NavigateAndSelect or a child click) instead of collapsing
+            // the selection back to the parent when navigation completes.
+            var keepAIImagesChild = string.Equals(route, "AIImages", StringComparison.OrdinalIgnoreCase) &&
+                Nav.SelectedItem is NavigationViewItem { Tag: string selectedTag } &&
+                selectedTag.StartsWith("AIImages:", StringComparison.OrdinalIgnoreCase);
+            if (keepAIImagesChild && Nav.SelectedItem is NavigationViewItem selectedChild)
+            {
+                _currentAIImagesChild = selectedChild;
+            }
+            if (!keepAIImagesChild)
+            {
+                // PRE-30: finally-guarded sync flag (both call sites).
+                _syncingSelection = true;
+                try
+                {
+                    Nav.SelectedItem = item;
+                }
+                finally
+                {
+                    _syncingSelection = false;
+                }
+            }
+        }
+        else
+        {
+            // PRE-04: Models/Compare - clear the stale highlight and hide
+            // the indicator instead of leaving the previous page selected.
+            ClearNavSelection();
         }
 
         if (ContentFrame.Content is FrameworkElement page)
@@ -642,6 +1236,49 @@ public sealed partial class ShellPage : Page
         }
 
         QueueIndicatorUpdate(animate: true);
+    }
+
+    private void ScheduleLastPageSave(string route)
+    {
+        if (_suppressLastPageSave) return;
+        if (route is "Models" or "Compare") return;
+        try
+        {
+            // Debounce rapid navigation: only the latest route is saved.
+            // The previous CTS is cancelled but deliberately not disposed
+            // here - the pending delay may still observe its token.
+            _lastPageSaveCts?.Cancel();
+            var cts = new CancellationTokenSource();
+            _lastPageSaveCts = cts;
+            _ = SaveLastPageDebouncedAsync(route, cts.Token);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Could not schedule last-page save: {Message}", ex.Message);
+        }
+    }
+
+    private async Task SaveLastPageDebouncedAsync(string route, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(500, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (App.IsClosing) return;
+            await _settings.UpdateAsync(s => s.General.LastPage = route);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer navigation.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Settings service torn down during shutdown.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Could not save last page: {Message}", ex.Message);
+        }
     }
 
     private void OnStatusCardClick(object sender, RoutedEventArgs e)
@@ -668,15 +1305,26 @@ public sealed partial class ShellPage : Page
         if (ContentFrame.Content is FrameworkElement page) _theme.ApplyTo(page);
     }
 
+    // PRE-23: coalesce bursts of job/status events into at most one
+    // queued UpdateStatus (same queued-flag pattern as
+    // ScheduleActiveNotificationUpdate).
     private void QueueStatusUpdate()
     {
-        if (!_dispatcher.HasThreadAccess)
+        if (Interlocked.Exchange(ref _statusUpdateQueued, 1) == 1) return;
+        var dispatcher = UiDispatcher;
+        if (dispatcher is null)
         {
-            _dispatcher.TryEnqueue(UpdateStatus);
+            Interlocked.Exchange(ref _statusUpdateQueued, 0);
             return;
         }
-
-        UpdateStatus();
+        if (!dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            Interlocked.Exchange(ref _statusUpdateQueued, 0);
+            UpdateStatus();
+        }))
+        {
+            Interlocked.Exchange(ref _statusUpdateQueued, 0);
+        }
     }
 
     private void UpdateStatus()
@@ -714,21 +1362,21 @@ public sealed partial class ShellPage : Page
 
             if (!_registry.IsInitialized)
             {
-                ApplyStatus("Starting engines…", "Checking local capabilities", "WarningBrush",
-                    false, 0, false, "Start");
+                ApplyStatus(LocalizationService.T("Starting engines…"), LocalizationService.T("Checking local capabilities"), "WarningBrush",
+                    false, 0, false, LocalizationService.T("Start"));
                 return;
             }
 
             var unavailable = _registry.Engines.Where(e => !e.IsAvailable).ToList();
             if (unavailable.Count > 0)
             {
-                ApplyStatus("Engine attention needed",
+                ApplyStatus(LocalizationService.T("Engine attention needed"),
                     LocalizationService.F("{0} unavailable", unavailable[0].DisplayName), "DangerBrush",
-                    false, 0, false, "Issue");
+                    false, 0, false, LocalizationService.T("Issue"));
                 return;
             }
 
-            ApplyStatus("Ready", "All engines available locally", "SuccessBrush", false, 0, false, "Ready");
+            ApplyStatus(LocalizationService.T("Ready"), LocalizationService.T("All engines available locally"), "SuccessBrush", false, 0, false, LocalizationService.T("Ready"));
         }
         catch (Exception ex)
         {
@@ -740,9 +1388,11 @@ public sealed partial class ShellPage : Page
         double progress, bool indeterminate, string compactLabel)
     {
         var brush = GetThemeBrush(brushKey);
-        var localizedTitle = LocalizationService.T(title);
-        var localizedDetail = LocalizationService.T(detail);
-        var localizedCompact = LocalizationService.T(compactLabel);
+        // PRE-05: title/detail/compact arrive already localized exactly
+        // once from UpdateStatus; never T() them again here.
+        var localizedTitle = title;
+        var localizedDetail = detail;
+        var localizedCompact = compactLabel;
         StatusTitle.Text = localizedTitle;
         StatusDetail.Text = localizedDetail;
         StatusDot.Fill = brush;
@@ -790,14 +1440,46 @@ public sealed partial class ShellPage : Page
     {
         try
         {
-            if (XamlApplication.Current.Resources.TryGetValue(key, out var direct) && direct is Brush directBrush)
-                return directBrush;
+            var resources = XamlApplication.Current?.Resources;
+            if (resources is null) return new SolidColorBrush(Colors.Gray);
 
             var themeKey = _theme.EffectiveTheme == ElementTheme.Dark ? "Dark" : "Light";
-            if (XamlApplication.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out var dictionary) &&
-                dictionary is ResourceDictionary resourceDictionary &&
-                resourceDictionary.TryGetValue(key, out var value) && value is Brush brush)
+
+            // Theme-only keys (SuccessBrush, WarningBrush, ...) are declared
+            // in Themes/ThemeResources.xaml, which App.xaml merges into
+            // Application.Resources. The Light/Dark dictionaries therefore
+            // live on that merged dictionary, not on Application.Resources
+            // itself. Search ThemeDictionaries on the app dictionary, then
+            // on each merged dictionary (and one nested level, matching the
+            // App -> merged ThemeResources structure), preferring the
+            // theme ThemeService has actually applied to the shell.
+            if (TryGetThemeBrush(resources, themeKey, key, out var brush))
                 return brush;
+            foreach (var merged in resources.MergedDictionaries)
+            {
+                if (TryGetThemeBrush(merged, themeKey, key, out brush))
+                    return brush;
+                foreach (var nested in merged.MergedDictionaries)
+                {
+                    if (TryGetThemeBrush(nested, themeKey, key, out brush))
+                        return brush;
+                }
+            }
+
+            // Fallback: direct/non-theme keys (including brushes ThemeService
+            // sets on Application.Resources) and plain merged brushes.
+            if (TryGetBrush(resources, key, out brush))
+                return brush;
+            foreach (var merged in resources.MergedDictionaries)
+            {
+                if (TryGetBrush(merged, key, out brush))
+                    return brush;
+                foreach (var nested in merged.MergedDictionaries)
+                {
+                    if (TryGetBrush(nested, key, out brush))
+                        return brush;
+                }
+            }
         }
         catch
         {
@@ -807,11 +1489,57 @@ public sealed partial class ShellPage : Page
         return new SolidColorBrush(Colors.Gray);
     }
 
+    private static bool TryGetThemeBrush(ResourceDictionary dictionary, string themeKey, string key, out Brush brush)
+    {
+        brush = null!;
+        try
+        {
+            if (dictionary.ThemeDictionaries.TryGetValue(themeKey, out var themed) &&
+                themed is ResourceDictionary themeDictionary &&
+                themeDictionary.TryGetValue(key, out var value) &&
+                value is Brush themedBrush)
+            {
+                brush = themedBrush;
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore lookup failures in this dictionary.
+        }
+        return false;
+    }
+
+    private static bool TryGetBrush(ResourceDictionary dictionary, string key, out Brush brush)
+    {
+        brush = null!;
+        try
+        {
+            if (dictionary.TryGetValue(key, out var value) && value is Brush directBrush)
+            {
+                brush = directBrush;
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore lookup failures in this dictionary.
+        }
+        return false;
+    }
+
     private void OnNotification(object? sender, AppNotification notification)
     {
-        if (!_dispatcher.HasThreadAccess)
+        var dispatcher = UiDispatcher;
+        if (dispatcher is null)
         {
-            _dispatcher.TryEnqueue(() => OnNotification(sender, notification));
+            _logger.LogWarning("Notification dropped in shell: no UI dispatcher ({Title})", notification.TitleSource);
+            return;
+        }
+        if (!dispatcher.HasThreadAccess)
+        {
+            if (!dispatcher.TryEnqueue(() => OnNotification(sender, notification)))
+                _logger.LogWarning("Notification could not be queued in shell ({Title})", notification.TitleSource);
             return;
         }
 
@@ -842,7 +1570,45 @@ public sealed partial class ShellPage : Page
             if (NotificationStack.Children.Contains(infoBar)) NotificationStack.Children.Remove(infoBar);
         }
 
-        infoBar.Closed += (_, _) => Remove();
+        var actionActed = false;
+        if (!string.IsNullOrWhiteSpace(notification.ActionLabelSource) && notification.Action is not null)
+        {
+            var actionButton = new Button
+            {
+                Content = LocalizationService.T(notification.ActionLabelSource)
+            };
+            AutomationProperties.SetAutomationId(actionButton, "NotificationActionButton");
+            actionButton.Click += (_, _) =>
+            {
+                actionActed = true;
+                try
+                {
+                    notification.Action();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Notification action failed: {Message}", ex.Message);
+                }
+                infoBar.IsOpen = false;
+                Remove();
+            };
+            infoBar.ActionButton = actionButton;
+        }
+
+        infoBar.Closed += (_, _) =>
+        {
+            Remove();
+            // PRE-07: an evicted toast (detached from the stack) was never
+            // seen; stamping it skipped would suppress the update forever.
+            if (!actionActed && infoBar.Parent is not null &&
+                notification.ActionId is { } actionId &&
+                actionId.StartsWith("sd-runtime-update:", StringComparison.Ordinal))
+            {
+                var tag = actionId["sd-runtime-update:".Length..];
+                if (!string.IsNullOrWhiteSpace(tag))
+                    _ = StampSkippedSdRuntimeUpdateAsync(tag);
+            }
+        };
         NotificationStack.Children.Insert(0, infoBar);
         while (NotificationStack.Children.Count > 3)
             NotificationStack.Children.RemoveAt(NotificationStack.Children.Count - 1);
@@ -862,6 +1628,18 @@ public sealed partial class ShellPage : Page
         TrackNotification(notification);
     }
 
+    private async Task StampSkippedSdRuntimeUpdateAsync(string tag)
+    {
+        try
+        {
+            await _settings.UpdateAsync(s => s.StableDiffusion.LastNotifiedSdRuntimeTag = tag);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Could not stamp skipped sd.cpp runtime update tag: {Message}", ex.Message);
+        }
+    }
+
     private void TrackNotification(AppNotification notification)
     {
         _notificationRecords.Insert(0, notification);
@@ -878,9 +1656,10 @@ public sealed partial class ShellPage : Page
 
     private void OnLanguageChanged(object? sender, EventArgs e)
     {
-        if (!_dispatcher.HasThreadAccess)
+        var dispatcher = UiDispatcher;
+        if (dispatcher is not null && !dispatcher.HasThreadAccess)
         {
-            _dispatcher.TryEnqueue(() => OnLanguageChanged(sender, e));
+            dispatcher.TryEnqueue(() => OnLanguageChanged(sender, e));
             return;
         }
 
@@ -888,6 +1667,12 @@ public sealed partial class ShellPage : Page
         RebuildNotificationHistory();
         RefreshActiveNotificationBars();
         UpdateActiveNotifications();
+        // PRE-06: force-refresh active job + download items from their
+        // stored sources so converter/plain bindings re-localize now,
+        // instead of staying in the previous language until the next
+        // state change.
+        foreach (var item in _activeNotifications) item.RefreshLocalization();
+        foreach (var download in _downloads.Items) download.RefreshLocalization();
         if (_onboardingActive) ShowOnboardingStep();
         UpdateStatus();
     }
@@ -900,6 +1685,9 @@ public sealed partial class ShellPage : Page
             {
                 bar.Title = notification.Title;
                 bar.Message = notification.Message;
+                if (bar.ActionButton is Button { } actionButton &&
+                    !string.IsNullOrWhiteSpace(notification.ActionLabelSource))
+                    actionButton.Content = LocalizationService.T(notification.ActionLabelSource);
             }
         }
     }
@@ -931,6 +1719,10 @@ public sealed partial class ShellPage : Page
 
     private async void OnModelPanelRequested(object? sender, ModelPanelFilter filter)
     {
+        // PRE-22: capture the generation at Show time; a Hide (or a newer
+        // Show) during InitializeAsync bumps it and wins - the pane is
+        // only opened when this generation is still current.
+        var generation = _modelPanel.OpenGeneration;
         try
         {
             if (ModelPanelHost.Content is not ModelManagerView view)
@@ -940,12 +1732,14 @@ public sealed partial class ShellPage : Page
             }
 
             await view.ViewModel.InitializeAsync();
+            if (generation != _modelPanel.OpenGeneration || !_modelPanel.IsOpen) return;
             view.ViewModel.SetPanelMode(filter, isPanelMode: true);
             ModelPanelSplitView.IsPaneOpen = true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Could not open the AI model panel");
+            if (generation != _modelPanel.OpenGeneration) return;
             _notifications.Notify("Could not open AI Models",
                 "The model library could not be initialized. Open Settings → Diagnostics for details.",
                 NotificationSeverity.Error);
@@ -959,11 +1753,20 @@ public sealed partial class ShellPage : Page
     {
         if (_activeNotificationUpdateQueued) return;
         _activeNotificationUpdateQueued = true;
-        _dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        var dispatcher = UiDispatcher;
+        if (dispatcher is null)
+        {
+            _activeNotificationUpdateQueued = false;
+            return;
+        }
+        if (!dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             _activeNotificationUpdateQueued = false;
             UpdateActiveNotifications();
-        });
+        }))
+        {
+            _activeNotificationUpdateQueued = false;
+        }
     }
 
     private void UpdateActiveNotifications()
@@ -1004,8 +1807,9 @@ public sealed partial class ShellPage : Page
 
     private void OnDownloadsChanged(object? sender, EventArgs e)
     {
-        if (_dispatcher.HasThreadAccess) UpdateActiveNotifications();
-        else _dispatcher.TryEnqueue(UpdateActiveNotifications);
+        var dispatcher = UiDispatcher;
+        if (dispatcher is not null && dispatcher.HasThreadAccess) UpdateActiveNotifications();
+        else dispatcher?.TryEnqueue(UpdateActiveNotifications);
     }
 
     private void UpdateNotificationBadge()

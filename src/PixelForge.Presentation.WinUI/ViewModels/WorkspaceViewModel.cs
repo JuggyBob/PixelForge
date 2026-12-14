@@ -111,6 +111,15 @@ public abstract partial class WorkspaceViewModel : ObservableObject
         var preferred = Formats.FirstOrDefault(f => string.Equals(f.Id, preferredFormatId, StringComparison.OrdinalIgnoreCase))
                         ?? Formats.FirstOrDefault();
         SelectedFormat = preferred;
+        // Formats was cleared and rebuilt above: even when the preferred
+        // format compares equal to the previous selection, the ComboBox /
+        // FormatPicker selection was nulled by the Clear(), so re-raise.
+        OnPropertyChanged(nameof(SelectedFormat));
+        // Same Clear()-induced nulling can hit the collision picker:
+        // re-select from settings if it was lost, and always re-raise.
+        SelectedCollision ??= CollisionOptions.FirstOrDefault(c => c.Policy == Settings.Settings.Converter.CollisionPolicy)
+                            ?? CollisionOptions[0];
+        OnPropertyChanged(nameof(SelectedCollision));
         RebuildFormatOutputOptions();
         _loadingFormat = false;
         OnFormatChanged();
@@ -222,8 +231,8 @@ public abstract partial class WorkspaceViewModel : ObservableObject
 
     private void ScheduleFormatDirectorySave()
     {
+        // CAI-17: cancel only; an in-flight save may still hold the token.
         _formatDirectorySaveCts?.Cancel();
-        _formatDirectorySaveCts?.Dispose();
         _formatDirectorySaveCts = new CancellationTokenSource();
         _ = SaveFormatDirectoriesAsync(_formatDirectorySaveCts.Token);
     }
@@ -339,15 +348,20 @@ public sealed partial class ImageWorkspaceViewModel : WorkspaceViewModel
     {
         Quality = settings.Settings.Converter.ImageQuality;
         PreserveMetadata = settings.Settings.Converter.ImagePreserveMetadata;
-        ResizeMode = new Option<ImageResizeMode>(ImageResizeMode.Fit, "Fit inside");
-        Resampling = new Option<ResamplingAlgorithm>(ResamplingAlgorithm.Lanczos, "Lanczos");
-        Transparency = new Option<TransparencyMode>(TransparencyMode.Preserve, "Preserve transparency");
+        // Select the actual list instances. The previous code created fresh
+        // records here; Transparency even used a different label
+        // ("Preserve transparency" vs the list's "Preserve alpha"), so the
+        // record compared unequal to every TransparencyOptions entry and
+        // the ComboBox rendered blank.
+        ResizeMode = ResizeModes.First(o => o.Value == ImageResizeMode.Fit);
+        Resampling = ResamplingOptions.First(o => o.Value == ResamplingAlgorithm.Lanczos);
+        Transparency = TransparencyOptions.First(o => o.Value == TransparencyMode.Preserve);
         TiffCompression = "Lzw";
     }
 
     public override OperationKind Operation => OperationKind.ImageConvert;
     public override string CategoryTitle => LocalizationService.T("Images");
-    public override string CategorySubtitle => "Convert, resize and optimise still images and animations.";
+    public override string CategorySubtitle => LocalizationService.T("Convert, resize and optimise still images and animations.");
     public override string CategoryGlyph => "\uE91B";
 
     public IReadOnlyList<Option<ImageResizeMode>> ResizeModes { get; } =
@@ -451,7 +465,7 @@ public sealed partial class ImageWorkspaceViewModel : WorkspaceViewModel
 
     protected override string BuildSummary()
     {
-        if (SelectedFormat is null) return "Choose an output format";
+        if (SelectedFormat is null) return LocalizationService.T("Choose an output format");
         var resize = EnableResize
             ? ResizeWidth is > 0 || ResizeHeight is > 0
                 ? " · " + LocalizationService.F("resize {0} × {1}",

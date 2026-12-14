@@ -33,6 +33,7 @@ public sealed record FormatDefinition
         TechnicalId = technicalId ?? TechnicalId,
         MuxerName = MuxerName,
         Aliases = Aliases,
+        KnownExtensions = KnownExtensions,
         CanRead = canRead,
         CanWrite = canWrite,
         SupportsAlpha = SupportsAlpha,
@@ -227,6 +228,17 @@ public static class FormatCatalog
         SortOrder = 70, TechnicalId = "ogg", MuxerName = "ogg"
     };
 
+    // DOM-09: .mka is audio-only Matroska. It lives on this audio definition
+    // (not on the video Mkv definition) so DetectCategoryByExtension(".mka")
+    // yields Audio. CapabilityRegistry keeps it out of audio *output*
+    // formats (no encoder advertises the "mka" container id).
+    public static readonly FormatDefinition Mka = new()
+    {
+        Id = "mka", Extension = ".mka", DisplayName = "Matroska Audio", Category = MediaCategory.Audio,
+        Aliases = ["mka", "matroska audio"], KnownExtensions = [".mka"], IsLossy = true, IsContainer = true,
+        SortOrder = 80, TechnicalId = "matroska", MuxerName = "matroska"
+    };
+
     public static readonly FormatDefinition Mp4 = new()
     {
         Id = "mp4", Extension = ".mp4", DisplayName = "MPEG-4 Video", Category = MediaCategory.Video,
@@ -237,7 +249,7 @@ public static class FormatCatalog
     public static readonly FormatDefinition Mkv = new()
     {
         Id = "mkv", Extension = ".mkv", DisplayName = "Matroska Video", Category = MediaCategory.Video,
-        Aliases = ["mkv", "matroska"], KnownExtensions = [".mkv", ".mka"], IsContainer = true,
+        Aliases = ["mkv", "matroska"], KnownExtensions = [".mkv"], IsContainer = true,
         SortOrder = 20, TechnicalId = "matroska", MuxerName = "matroska"
     };
 
@@ -273,7 +285,7 @@ public static class FormatCatalog
         [Png, Jpeg, WebP, Avif, Tiff, Bmp, Gif, Ico, Heic, Jxl, Tga, Pnm, Svg, Psd, Exr, Hdr, Qoi, Dds];
 
     public static readonly IReadOnlyList<FormatDefinition> AudioFormats =
-        [Mp3, Wav, Flac, M4a, Aac, Ogg, Opus];
+        [Mp3, Wav, Flac, M4a, Aac, Ogg, Opus, Mka];
 
     public static readonly IReadOnlyList<FormatDefinition> VideoFormats =
         [Mp4, Mkv, Mov, WebM, Avi, AnimatedGif];
@@ -283,6 +295,22 @@ public static class FormatCatalog
 
     private static readonly Dictionary<string, FormatDefinition> ById =
         All.GroupBy(f => f.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+    // DOM-08 secondary lookup steps (first definition in catalog order wins
+    // ties): Aliases, then TechnicalId. Built once; both dictionaries are
+    // OrdinalIgnoreCase and keyed by the trimmed value.
+    private static readonly Dictionary<string, FormatDefinition> ByAlias = BuildSecondaryMap(f => f.Aliases);
+    private static readonly Dictionary<string, FormatDefinition> ByTechnicalId = BuildSecondaryMap(f => f.TechnicalId is null ? [] : [f.TechnicalId]);
+
+    private static Dictionary<string, FormatDefinition> BuildSecondaryMap(Func<FormatDefinition, IEnumerable<string>> keys)
+    {
+        var map = new Dictionary<string, FormatDefinition>(StringComparer.OrdinalIgnoreCase);
+        foreach (var format in All)
+            foreach (var key in keys(format))
+                if (!string.IsNullOrWhiteSpace(key))
+                    map.TryAdd(key.Trim().TrimStart('.'), format);
+        return map;
+    }
 
     private static readonly Dictionary<string, FormatDefinition> ByExtension = BuildExtensionMap();
 
@@ -302,10 +330,38 @@ public static class FormatCatalog
         return map;
     }
 
+    /// <summary>
+    /// DOM-08 lookup contract (shared <see cref="CatalogLookup"/> normalization:
+    /// trim + OrdinalIgnoreCase, leading dots stripped): exact <c>Id</c> first,
+    /// then <c>Aliases</c>, then <c>TechnicalId</c>; first definition in catalog
+    /// order wins ties. DOM-09: <c>gif</c> is deliberately defined twice (image
+    /// and video share the id because the video id is also the FFmpeg muxer /
+    /// container id consumers compare against). Unqualified lookup therefore
+    /// returns the image definition (first in <see cref="All"/>); use
+    /// <see cref="FindById(string?, MediaCategory)"/> to disambiguate.
+    /// </summary>
     public static FormatDefinition? FindById(string? id)
     {
-        if (string.IsNullOrWhiteSpace(id)) return null;
-        return ById.GetValueOrDefault(id.Trim().TrimStart('.'));
+        var value = CatalogLookup.NormalizeId(id)?.TrimStart('.');
+        if (value is null) return null;
+        return ById.GetValueOrDefault(value)
+               ?? ByAlias.GetValueOrDefault(value)
+               ?? ByTechnicalId.GetValueOrDefault(value);
+    }
+
+    /// <summary>
+    /// Category-qualified lookup (DOM-09): restricts the DOM-08 contract to
+    /// one category, resolving the shared <c>gif</c> id to the intended
+    /// image or video definition.
+    /// </summary>
+    public static FormatDefinition? FindById(string? id, MediaCategory category)
+    {
+        var value = CatalogLookup.NormalizeId(id)?.TrimStart('.');
+        if (value is null) return null;
+        var candidates = All.Where(f => f.Category == category);
+        return candidates.FirstOrDefault(f => string.Equals(f.Id, value, StringComparison.OrdinalIgnoreCase))
+               ?? candidates.FirstOrDefault(f => f.Aliases.Contains(value, StringComparer.OrdinalIgnoreCase))
+               ?? candidates.FirstOrDefault(f => string.Equals(f.TechnicalId, value, StringComparison.OrdinalIgnoreCase));
     }
 
     public static FormatDefinition? FindByExtension(string? extension)

@@ -7,6 +7,9 @@
     <ProjectReference Include="..\PixelForge.Domain\PixelForge.Domain.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="PixelForge.Tests.Integration" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Magick.NET-Q16-x64" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />

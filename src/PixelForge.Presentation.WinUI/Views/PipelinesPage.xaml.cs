@@ -426,27 +426,41 @@ public sealed partial class PipelinesPage : Page, ILocalizationAwarePage
         BuildActionLibrary();
     }
 
+    // One consistent coordinate space for palette drags: ActionCardHost
+    // reports e.Point in PipelinesRoot space (CoordinateRoot = PipelinesRoot,
+    // set where the cards are built). PipelineCanvas's drop-indicator and
+    // insert APIs take a point in Canvas/viewport space (they feed
+    // ScreenToWorld, which is relative to the canvas viewport), and
+    // IsInsideCanvas bounds-checks against the canvas size. So convert
+    // Root -> Canvas exactly once, here, and use Canvas space everywhere
+    // below. (The old code applied Canvas.TransformToVisual(PipelinesRoot)
+    // - a Canvas->Root transform - to an already-root point, adding the
+    // canvas offset a second time: drops landed low by the header/padding
+    // height and bottom-edge drops were wrongly rejected.)
+    private Point ToCanvasPoint(Point rootPoint) =>
+        PipelinesRoot.TransformToVisual(Canvas).TransformPoint(rootPoint);
+
     private void OnActionCardDragProgress(object? sender, ActionDragEventArgs e)
     {
-        var local = Canvas.TransformToVisual(PipelinesRoot).TransformPoint(e.Point);
-        if (IsInsideCanvas(local)) Canvas.ShowActionDropIndicator(local);
+        var viewportPoint = ToCanvasPoint(e.Point);
+        if (IsInsideCanvas(viewportPoint)) Canvas.ShowActionDropIndicator(viewportPoint);
         else Canvas.HideActionDropIndicator();
     }
 
     private async void OnActionCardDragCompleted(object? sender, ActionDragEventArgs e)
     {
         Canvas.HideActionDropIndicator();
-        var local = Canvas.TransformToVisual(PipelinesRoot).TransformPoint(e.Point);
-        if (!IsInsideCanvas(local)) return;
-        await Canvas.InsertActionFromPaletteAsync(e.ActionId, local);
+        var viewportPoint = ToCanvasPoint(e.Point);
+        if (!IsInsideCanvas(viewportPoint)) return;
+        await Canvas.InsertActionFromPaletteAsync(e.ActionId, viewportPoint);
     }
 
     private void OnActionCardDragCanceled(object? sender, EventArgs e) =>
         Canvas.HideActionDropIndicator();
 
-    private bool IsInsideCanvas(Point local) =>
-        local.X >= 0 && local.Y >= 0 &&
-        local.X <= Canvas.ActualWidth && local.Y <= Canvas.ActualHeight;
+    private bool IsInsideCanvas(Point viewportPoint) =>
+        viewportPoint.X >= 0 && viewportPoint.Y >= 0 &&
+        viewportPoint.X <= Canvas.ActualWidth && viewportPoint.Y <= Canvas.ActualHeight;
 
     private void OnEditorGraphChanged(object? sender, EventArgs e)
     {

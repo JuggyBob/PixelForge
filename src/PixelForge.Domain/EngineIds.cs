@@ -11,4 +11,5 @@ public static class EngineIds
     public const string Ocr = "ocr";
     public const string Documents = "documents";
     public const string Archives = "archives";
+    public const string ImageGeneration = "image-generation";
 }

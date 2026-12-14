@@ -41,12 +41,17 @@ public sealed partial class BeforeAfterView : UserControl
         BeforeImage.Height = height;
         try
         {
-            AfterImage.Source = new BitmapImage(new Uri(outputPath));
-            BeforeImage.Source = new BitmapImage(new Uri(inputPath));
+            // PRE-25: build file:// URIs from absolute, escaped paths so
+            // '#', spaces and relative paths cannot corrupt the load, and
+            // decode at display width instead of full resolution.
+            AfterImage.Source = LoadBitmap(outputPath, width);
+            BeforeImage.Source = LoadBitmap(inputPath, width);
         }
         catch
         {
-            EmptyText.Visibility = Visibility.Visible;
+            // PRE-25: reset dimensions/sources so HasImages cannot stay
+            // true over an empty state.
+            Clear();
             return;
         }
 
@@ -57,6 +62,16 @@ public sealed partial class BeforeAfterView : UserControl
             FitToScreen();
             UpdateDividerVisuals();
         });
+    }
+
+    private static BitmapImage LoadBitmap(string path, int decodePixelWidth)
+    {
+        var fullPath = Path.GetFullPath(path);
+        return new BitmapImage
+        {
+            UriSource = new Uri(fullPath),
+            DecodePixelWidth = decodePixelWidth
+        };
     }
 
     public void Clear()

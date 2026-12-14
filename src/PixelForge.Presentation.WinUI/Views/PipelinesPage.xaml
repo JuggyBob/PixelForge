@@ -253,12 +253,12 @@
                 </Grid>
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4"
                             HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <Button Command="{Binding Editor.UndoCommand}" Style="{StaticResource ToolbarIconButtonStyle}"
+                    <Button Command="{Binding Editor.UndoCommand}" IsEnabled="{Binding Editor.CanUndo}" Style="{StaticResource ToolbarIconButtonStyle}"
                             loc:Loc.ToolTip="Undo" loc:Loc.AutomationName="Undo"
                             AutomationProperties.AutomationId="PipelineUndo">
                         <FontIcon Glyph="&#xE7A7;" FontFamily="{ThemeResource IconFontFamily}" FontSize="16" />
                     </Button>
-                    <Button Command="{Binding Editor.RedoCommand}" Style="{StaticResource ToolbarIconButtonStyle}"
+                    <Button Command="{Binding Editor.RedoCommand}" IsEnabled="{Binding Editor.CanRedo}" Style="{StaticResource ToolbarIconButtonStyle}"
                             loc:Loc.ToolTip="Redo" loc:Loc.AutomationName="Redo"
                             AutomationProperties.AutomationId="PipelineRedo">
                         <FontIcon Glyph="&#xE7A6;" FontFamily="{ThemeResource IconFontFamily}" FontSize="16" />

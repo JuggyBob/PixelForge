@@ -29,12 +29,37 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
     {
     }
 
+    private readonly ISdCppRuntimeManager? _sdRuntimes;
+    private readonly INcnnRuntimeManager? _ncnnRuntimes;
+    private readonly ILlamaCppRuntimeManager? _llamaRuntimes;
+
     public CapabilityRegistry(IEnumerable<IProcessingEngine> engines, ILogger<CapabilityRegistry> logger,
-        IAppPaths? paths)
+        IAppPaths? paths,
+        ISdCppRuntimeManager? sdRuntimes = null,
+        INcnnRuntimeManager? ncnnRuntimes = null,
+        ILlamaCppRuntimeManager? llamaRuntimes = null)
     {
         _engines = engines.ToList();
         _logger = logger;
         _paths = paths;
+        _sdRuntimes = sdRuntimes;
+        _ncnnRuntimes = ncnnRuntimes;
+        _llamaRuntimes = llamaRuntimes;
+        // Mid-session runtime installs/removals must not leave stale engine
+        // availability behind until restart (probe results are cached):
+        // re-probe whenever a runtime manager reports a change. The
+        // registry gate inside RefreshAsync serializes concurrent calls.
+        if (sdRuntimes is not null) sdRuntimes.RuntimesChanged += OnRuntimeChanged;
+        if (ncnnRuntimes is not null) ncnnRuntimes.RuntimesChanged += OnRuntimeChanged;
+        if (llamaRuntimes is not null) llamaRuntimes.RuntimesChanged += OnRuntimeChanged;
+    }
+
+    private void OnRuntimeChanged(object? sender, EventArgs e) => _ = RefreshAfterRuntimeChangeAsync();
+
+    private async Task RefreshAfterRuntimeChangeAsync()
+    {
+        try { await RefreshAsync(CancellationToken.None); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Capability refresh after runtime change failed"); }
     }
 
     public bool IsInitialized => _state.IsInitialized;
@@ -69,7 +94,9 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
                 _state = BuildState(cached);
                 _logger.LogInformation("Capability registry restored from cache with {Count} engines", cached.Count);
                 CapabilitiesChanged?.Invoke(this, EventArgs.Empty);
-                _ = RefreshInBackgroundAsync(cancellationToken);
+                // APP-JOB-13: the background refresh must not die with the
+                // first caller's token; it owns its own lifetime.
+                _ = RefreshInBackgroundAsync(CancellationToken.None);
                 return;
             }
 
@@ -99,8 +126,28 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
         }
     }
 
+    // Runtime managers initialize lazily on some hosts (the GUI probes
+    // engines before the manager init steps run), so a probe would read
+    // an empty installed-runtime list and permanently cache "not
+    // installed" until first actual use. Initialization is idempotent;
+    // ensure it has happened before probing.
+    private async Task EnsureRuntimeManagersInitializedAsync(CancellationToken cancellationToken)
+    {
+        async Task InitAsync(string name, Func<Task>? init)
+        {
+            if (init is null) return;
+            try { await init(); }
+            catch (Exception ex) { _logger.LogWarning(ex, "{Manager} initialization failed during capability refresh", name); }
+        }
+
+        await InitAsync("stable-diffusion.cpp runtime", _sdRuntimes is null ? null : () => _sdRuntimes.InitializeAsync(cancellationToken));
+        await InitAsync("NCNN runtime", _ncnnRuntimes is null ? null : () => _ncnnRuntimes.InitializeAsync(cancellationToken));
+        await InitAsync("llama.cpp runtime", _llamaRuntimes is null ? null : () => _llamaRuntimes.InitializeAsync(cancellationToken));
+    }
+
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
+        await EnsureRuntimeManagersInitializedAsync(cancellationToken);
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -110,15 +157,31 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
                 var probeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
-                    var capability = await engine.ProbeAsync(cancellationToken);
+                    // APP-JOB-19: a probe that ignores its token must not hold
+                    // the registry gate forever; bound each probe (generous
+                    // vs the ~25s engine-internal probes) and degrade alone.
+                    var capability = await engine.ProbeAsync(cancellationToken)
+                        .WaitAsync(TimeSpan.FromSeconds(45), cancellationToken);
                     var probeMs = System.Diagnostics.Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds;
                     if (probeMs >= 50)
                         _logger.LogInformation("Engine probe {Engine} completed in {Elapsed:0.0} ms", engine.Id, probeMs);
                     return capability;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException ex)
                 {
-                    throw;
+                    // Only the caller's token aborts the whole refresh. An
+                    // engine's own internal timeout/cancellation degrades
+                    // just that engine; successful probes are retained.
+                    if (cancellationToken.IsCancellationRequested)
+                        throw;
+                    _logger.LogWarning(ex, "Engine {Engine} probe was cancelled internally; marking it unavailable", engine.Id);
+                    return new EngineCapability
+                    {
+                        EngineId = engine.Id,
+                        DisplayName = engine.DisplayName,
+                        IsAvailable = false,
+                        Error = ex.Message
+                    };
                 }
                 catch (Exception ex)
                 {
@@ -178,6 +241,7 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
             OperationKind.ImageProcess => MediaCategory.Image,
             OperationKind.VideoProcess => MediaCategory.Video,
             OperationKind.VideoUpscale => MediaCategory.Video,
+            OperationKind.GenerateImage => MediaCategory.Image,
             _ => MediaCategory.Unknown
         });
 
@@ -193,13 +257,17 @@ public sealed class CapabilityRegistry : ICapabilityRegistry
                    string.Equals(f.Id, value.TrimStart('.'), StringComparison.OrdinalIgnoreCase));
     }
 
+    // DOM-10: match the primary extension AND every KnownExtensions alias
+    // (.jpeg/.tiff/.heif/.m4v/.qt/...), trimmed and case-insensitive.
     public MediaFormat? FindFormatByExtension(string extension, MediaCategory? category = null)
     {
         if (string.IsNullOrWhiteSpace(extension)) return null;
-        var ext = extension.StartsWith('.') ? extension : "." + extension;
+        var ext = extension.Trim();
+        if (!ext.StartsWith('.')) ext = "." + ext;
         return _state.AllFormats.FirstOrDefault(f =>
             (category is null || f.Category == category) &&
-            string.Equals(f.NormalizedExtension, ext, StringComparison.OrdinalIgnoreCase));
+            (string.Equals(f.NormalizedExtension, ext, StringComparison.OrdinalIgnoreCase) ||
+             (f.KnownExtensions?.Any(k => string.Equals(k, ext, StringComparison.OrdinalIgnoreCase)) ?? false)));
     }
 
     public IReadOnlyList<CodecCapability> GetVideoCodecs(string containerId)

@@ -17,6 +17,12 @@ public sealed class OcrModelManager : IOcrModelManager
     private readonly object _lock = new();
     private readonly object _initializationLock = new();
     private readonly List<InstalledOcrModel> _installed = [];
+    // Models accepted at startup on size evidence only; their catalog
+    // SHA-256 hashes have not been checked in this process yet. Guarded by _lock.
+    private readonly HashSet<string> _unverifiedModels = new(StringComparer.OrdinalIgnoreCase);
+    // SDR-10 residual: no size+mtime fingerprint fast path - every
+    // resolve re-hashes all files in full (in parallel), so a same-size
+    // swap with a restored mtime is always detected.
     private Task? _initializationTask;
     private bool _initialized;
 
@@ -52,11 +58,19 @@ public sealed class OcrModelManager : IOcrModelManager
         }
     }
 
-    private Task InitializeCoreAsync()
+    private async Task InitializeCoreAsync()
     {
         try
         {
+            // SDR-20: sweep stale ".{id}.download" staging directories and
+            // reconcile transactional .backup copies (restore a
+            // hash-valid backup when the destination is missing, delete
+            // the stale backup when it exists).
+            SweepStaleDownloadStaging();
+            await RestoreModelBackupsAsync();
+
             var models = new List<InstalledOcrModel>();
+            var unverified = new List<string>();
             foreach (var descriptor in OcrModelCatalog.All)
             {
                 var directory = Path.Combine(ModelDirectory, descriptor.Id);
@@ -68,6 +82,7 @@ public sealed class OcrModelManager : IOcrModelManager
                     if (!File.Exists(main) || !File.Exists(mmproj)) continue;
                     var valid = new FileInfo(main).Length == descriptor.MainModel.SizeBytes &&
                                 new FileInfo(mmproj).Length == descriptor.MmprojModel.SizeBytes;
+                    if (valid) unverified.Add(descriptor.Id);
                     models.Add(new InstalledOcrModel
                     {
                         Descriptor = descriptor,
@@ -87,6 +102,7 @@ public sealed class OcrModelManager : IOcrModelManager
 
                 var ppValid = new FileInfo(detector).Length == descriptor.Detector.SizeBytes &&
                               new FileInfo(recognizer).Length == descriptor.Recognizer.SizeBytes;
+                if (ppValid) unverified.Add(descriptor.Id);
                 models.Add(new InstalledOcrModel
                 {
                     Descriptor = descriptor,
@@ -102,15 +118,66 @@ public sealed class OcrModelManager : IOcrModelManager
             {
                 _installed.Clear();
                 _installed.AddRange(models);
+                _unverifiedModels.Clear();
+                foreach (var id in unverified) _unverifiedModels.Add(id);
             }
 
             _initialized = true;
             ModelsChanged?.Invoke(this, EventArgs.Empty);
-            return Task.CompletedTask;
         }
         finally
         {
             lock (_initializationLock) _initializationTask = null;
+        }
+    }
+
+    private void SweepStaleDownloadStaging()
+    {
+        try
+        {
+            if (!Directory.Exists(ModelDirectory)) return;
+            foreach (var directory in Directory.GetDirectories(ModelDirectory))
+            {
+                var name = Path.GetFileName(directory);
+                if (!name.StartsWith(".", StringComparison.Ordinal) ||
+                    !name.EndsWith(".download", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                _logger.LogInformation("Sweeping stale OCR model download staging directory {Path}", directory);
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not sweep stale OCR download staging under {Directory}", ModelDirectory);
+        }
+    }
+
+    private async Task RestoreModelBackupsAsync()
+    {
+        foreach (var descriptor in OcrModelCatalog.All)
+        {
+            var destination = Path.Combine(ModelDirectory, descriptor.Id);
+            var backup = destination + ".backup";
+            if (!Directory.Exists(backup)) continue;
+            if (Directory.Exists(destination))
+            {
+                _logger.LogInformation("Sweeping stale OCR model backup {Path}", backup);
+                try { Directory.Delete(backup, recursive: true); } catch { }
+                continue;
+            }
+
+            try
+            {
+                await VerifyInstalledFilesAsync(descriptor, backup, CancellationToken.None);
+                Directory.Move(backup, destination);
+                _logger.LogWarning("Restored OCR model backup {Backup} to {Destination} after an interrupted install", backup, destination);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex,
+                    "OCR model backup {Backup} was not restored: it does not match the catalog hashes for {Model}",
+                    backup, descriptor.Id);
+            }
         }
     }
 
@@ -128,7 +195,25 @@ public sealed class OcrModelManager : IOcrModelManager
         if (descriptor is null) return new OcrModelDownloadResult { Success = false, Error = "Unknown OCR model." };
         var existing = GetInstalled(modelId);
         if (existing is { IsValid: true })
-            return new OcrModelDownloadResult { Success = true, Model = existing };
+        {
+            // SDR-10 residual: always re-prove the catalog hashes here; no
+            // fingerprint reuse. SDR-15: hand back the freshly re-read
+            // entry only, never a stale snapshot.
+            try
+            {
+                await VerifyInstalledFilesAsync(existing.Descriptor, existing.DirectoryPath, cancellationToken);
+                lock (_lock) _unverifiedModels.Remove(modelId);
+                var fresh = GetInstalled(modelId);
+                if (fresh is { IsValid: true })
+                    return new OcrModelDownloadResult { Success = true, Model = fresh };
+                _logger.LogWarning("OCR model {Model} entry disappeared or became invalid after verification; downloading again", modelId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Existing OCR model {Model} failed integrity verification; downloading again", modelId);
+                MarkInvalid(existing, ex.Message);
+            }
+        }
         if (descriptor.Backend == OcrBackendKind.LlamaCpp)
             return await DownloadLlamaCppAsync(descriptor, progress, cancellationToken);
 
@@ -169,15 +254,34 @@ public sealed class OcrModelManager : IOcrModelManager
                 await VerifyFileAsync(temp, file, cancellationToken);
             }
 
-            var dictionarySource = FindDictionarySource(descriptor.DictionaryFileName);
-            if (dictionarySource is null)
+            // SDR-13: try each candidate source in order, but only a copy
+            // whose size+SHA-256 match the catalog pin is accepted; a
+            // mismatching candidate is discarded and the next one tried.
+            // If no candidate verifies, the install fails.
+            var dictionaryDestination = Path.Combine(staging, descriptor.DictionaryFileName);
+            var dictionaryInstalled = false;
+            foreach (var dictionarySource in FindDictionarySources(descriptor.DictionaryFileName))
+            {
+                try
+                {
+                    File.Copy(dictionarySource, dictionaryDestination, overwrite: true);
+                    await VerifyDictionaryAsync(staging, descriptor, cancellationToken);
+                    dictionaryInstalled = true;
+                    break;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "OCR dictionary candidate {Path} failed verification; trying the next source", dictionarySource);
+                }
+            }
+
+            if (!dictionaryInstalled)
                 return new OcrModelDownloadResult
                 {
                     Success = false,
-                    Error = "The OCR dictionary resource is missing from the PixelForge installation.",
+                    Error = "The OCR dictionary resource is missing from the PixelForge installation or failed its SHA-256 verification.",
                     Details = descriptor.DictionaryFileName
                 };
-            File.Copy(dictionarySource, Path.Combine(staging, descriptor.DictionaryFileName), overwrite: true);
 
             progress?.Report(new OcrModelDownloadProgress
             {
@@ -205,6 +309,7 @@ public sealed class OcrModelManager : IOcrModelManager
             {
                 _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase));
                 _installed.Add(installed);
+                _unverifiedModels.Remove(descriptor.Id);
             }
 
             ModelsChanged?.Invoke(this, EventArgs.Empty);
@@ -267,6 +372,7 @@ public sealed class OcrModelManager : IOcrModelManager
         {
             await VerifyFileAsync(Path.Combine(directory, descriptor.DetectorFileName), descriptor.Detector, cancellationToken);
             await VerifyFileAsync(Path.Combine(directory, descriptor.RecognizerFileName), descriptor.Recognizer, cancellationToken);
+            await VerifyDictionaryAsync(directory, descriptor, cancellationToken);
             ValidateOnnxFiles(directory, descriptor);
             var model = new InstalledOcrModel
             {
@@ -282,6 +388,7 @@ public sealed class OcrModelManager : IOcrModelManager
             {
                 _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, modelId, StringComparison.OrdinalIgnoreCase));
                 _installed.Add(model);
+                _unverifiedModels.Remove(modelId);
             }
 
             ModelsChanged?.Invoke(this, EventArgs.Empty);
@@ -318,8 +425,24 @@ public sealed class OcrModelManager : IOcrModelManager
         try
         {
             var directory = Path.Combine(ModelDirectory, descriptor.Id);
-            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
-            lock (_lock) _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, modelId, StringComparison.OrdinalIgnoreCase));
+            if (Directory.Exists(directory))
+            {
+                try
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Could not remove OCR model directory {Path}", directory);
+                    return false;
+                }
+            }
+
+            lock (_lock)
+            {
+                _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, modelId, StringComparison.OrdinalIgnoreCase));
+                _unverifiedModels.Remove(modelId);
+            }
             ModelsChanged?.Invoke(this, EventArgs.Empty);
             return true;
         }
@@ -329,13 +452,22 @@ public sealed class OcrModelManager : IOcrModelManager
         }
     }
 
-    public Task DiscardPartialAsync(string modelId, CancellationToken cancellationToken = default)
+    // SDR-16: take the download gate so a discard never deletes the
+    // staging directory out from under an active gated download.
+    public async Task DiscardPartialAsync(string modelId, CancellationToken cancellationToken = default)
     {
         var descriptor = OcrModelCatalog.Find(modelId);
-        if (descriptor is null) return Task.CompletedTask;
-        var staging = Path.Combine(ModelDirectory, $".{descriptor.Id}.download");
-        try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
-        return Task.CompletedTask;
+        if (descriptor is null) return;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var staging = Path.Combine(ModelDirectory, $".{descriptor.Id}.download");
+            try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); } catch { }
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public bool HasPartialDownload(string modelId)
@@ -360,11 +492,122 @@ public sealed class OcrModelManager : IOcrModelManager
         await InitializeAsync(cancellationToken);
         var model = GetInstalled(modelId);
         if (model is not { IsValid: true }) return null;
-        if (model.Descriptor.Backend == OcrBackendKind.LlamaCpp)
-            return File.Exists(model.MainModelPath) && File.Exists(model.MmprojPath) ? model : null;
-        return File.Exists(model.DetectorPath) && File.Exists(model.RecognizerPath) && File.Exists(model.DictionaryPath)
-            ? model
-            : null;
+        var present = model.Descriptor.Backend == OcrBackendKind.LlamaCpp
+            ? File.Exists(model.MainModelPath) && File.Exists(model.MmprojPath)
+            : File.Exists(model.DetectorPath) && File.Exists(model.RecognizerPath) && File.Exists(model.DictionaryPath);
+        if (!present) return null;
+
+        // SDR-10 residual: EVERY resolve re-proves every catalog file by
+        // full SHA-256 (hashed in parallel across files); there is no
+        // fingerprint/size-only reuse of an earlier proof in this process.
+        // A same-size tamper is marked invalid here (the entry stays listed
+        // so the UI offers repair/re-download). SDR-15: the freshly
+        // re-read entry is returned, or null when it is gone/invalid -
+        // never the stale pre-verification snapshot.
+        try
+        {
+            await VerifyInstalledFilesAsync(model.Descriptor, model.DirectoryPath, cancellationToken);
+            lock (_lock) _unverifiedModels.Remove(modelId);
+            var fresh = GetInstalled(modelId);
+            return fresh is { IsValid: true } ? fresh : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "OCR model {Model} failed SHA-256 verification on resolve", modelId);
+            MarkInvalid(model, ex.Message);
+            return null;
+        }
+    }
+
+    private void MarkInvalid(InstalledOcrModel existing, string error)
+    {
+        var invalid = new InstalledOcrModel
+        {
+            Descriptor = existing.Descriptor,
+            DirectoryPath = existing.DirectoryPath,
+            ActualBytes = existing.ActualBytes,
+            InstalledAt = existing.InstalledAt,
+            IsValid = false,
+            ValidationError = error
+        };
+        lock (_lock)
+        {
+            _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, existing.Descriptor.Id, StringComparison.OrdinalIgnoreCase));
+            _installed.Add(invalid);
+            _unverifiedModels.Remove(existing.Descriptor.Id);
+        }
+
+        ModelsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static async Task VerifyDictionaryAsync(string directory, OcrModelDescriptor descriptor,
+        CancellationToken cancellationToken)
+    {
+        // SDR-13: the dictionary is pinned by size+SHA-256 in
+        // OcrModelCatalog (the descriptor itself carries only the file
+        // name), so it is hash-verified like the detector/recognizer. A
+        // swapped dictionary would silently remap recognition output.
+        // Unpinned descriptors fall back to present-and-non-empty.
+        var dictionary = Path.Combine(directory, descriptor.DictionaryFileName);
+        var pinned = OcrModelCatalog.DictionaryFor(descriptor);
+        if (pinned is not null)
+        {
+            await VerifyFileAsync(dictionary, pinned, cancellationToken);
+            return;
+        }
+
+        if (!File.Exists(dictionary) || new FileInfo(dictionary).Length == 0)
+            throw new InvalidDataException("The OCR dictionary file is missing or empty.");
+    }
+
+     private static async Task VerifyInstalledFilesAsync(OcrModelDescriptor descriptor, string directory,
+        CancellationToken cancellationToken)
+    {
+        // SDR-10 residual: full SHA-256 rehash of every catalog file on
+        // every call, hashed in parallel across files (each file gets its
+        // own stream/hash via the shared parallel hasher). Size checks run
+        // first in recorded order, then hash mismatches are reported in
+        // recorded order, preserving the serial verifier's first-failure
+        // semantics.
+        var expectedFiles = new List<(string Path, OcrModelFile File)>();
+        if (descriptor.Backend == OcrBackendKind.LlamaCpp)
+        {
+            if (descriptor.MainModel is null || descriptor.MmprojModel is null)
+                throw new InvalidDataException("The GGUF model file manifest is incomplete.");
+            expectedFiles.Add((Path.Combine(directory, descriptor.MainModel.FileName), descriptor.MainModel));
+            expectedFiles.Add((Path.Combine(directory, descriptor.MmprojModel.FileName), descriptor.MmprojModel));
+        }
+        else
+        {
+            expectedFiles.Add((Path.Combine(directory, descriptor.DetectorFileName), descriptor.Detector));
+            expectedFiles.Add((Path.Combine(directory, descriptor.RecognizerFileName), descriptor.Recognizer));
+        }
+
+        foreach (var (path, file) in expectedFiles)
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) throw new FileNotFoundException("The OCR model file is missing.", path);
+            if (info.Length != file.SizeBytes)
+                throw new InvalidDataException($"The OCR model file has an unexpected size: {info.Length:N0} bytes.");
+        }
+
+        var hashes = await SdImageModelManager.ComputeSha256ParallelAsync(
+            expectedFiles.Select(f => f.Path).ToArray(), cancellationToken);
+        for (var i = 0; i < expectedFiles.Count; i++)
+        {
+            if (!string.Equals(hashes[i], expectedFiles[i].File.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The OCR model file failed its SHA-256 integrity check.");
+        }
+
+        if (descriptor.Backend == OcrBackendKind.LlamaCpp)
+        {
+            EnsureGguf(directory, descriptor.MainModel!.FileName);
+            EnsureGguf(directory, descriptor.MmprojModel!.FileName);
+        }
+        else
+        {
+            await VerifyDictionaryAsync(directory, descriptor, cancellationToken);
+        }
     }
 
     private async Task<OcrModelDownloadResult> DownloadLlamaCppAsync(OcrModelDescriptor descriptor,
@@ -458,6 +701,7 @@ public sealed class OcrModelManager : IOcrModelManager
             {
                 _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase));
                 _installed.Add(installed);
+                _unverifiedModels.Remove(descriptor.Id);
             }
             ModelsChanged?.Invoke(this, EventArgs.Empty);
             return new OcrModelDownloadResult { Success = true, Model = installed };
@@ -540,6 +784,9 @@ public sealed class OcrModelManager : IOcrModelManager
             {
                 _installed.RemoveAll(m => string.Equals(m.Descriptor.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase));
                 _installed.Add(model);
+                // SDR-15: a successful validate proves the catalog hashes,
+                // so the model is no longer pending verification.
+                _unverifiedModels.Remove(descriptor.Id);
             }
             ModelsChanged?.Invoke(this, EventArgs.Empty);
             return model;
@@ -639,7 +886,7 @@ public sealed class OcrModelManager : IOcrModelManager
         // ONNX Runtime is linked by the OCR engine. The engine performs the full
         // graph check when it opens the models; here we guard against truncated
         // files before exposing the installation as valid.
-        foreach (var file in new[] { descriptor.DetectorFileName, descriptor.RecognizerFileName })
+        foreach (var file in new[] { descriptor.DetectorFileName, descriptor.RecognizerFileName, descriptor.DictionaryFileName })
         {
             var path = Path.Combine(directory, file);
             if (!File.Exists(path) || new FileInfo(path).Length == 0)
@@ -647,7 +894,7 @@ public sealed class OcrModelManager : IOcrModelManager
         }
     }
 
-    private static string? FindDictionarySource(string fileName)
+    private static IReadOnlyList<string> FindDictionarySources(string fileName)
     {
         var candidates = new List<string>
         {
@@ -662,6 +909,6 @@ public sealed class OcrModelManager : IOcrModelManager
             candidates.Add(Path.Combine(current.FullName, "third_party", "ocr", fileName));
         }
 
-        return candidates.FirstOrDefault(File.Exists);
+        return candidates.Where(File.Exists).ToList();
     }
 }

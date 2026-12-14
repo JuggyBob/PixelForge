@@ -1,16 +1,26 @@
+using System.Windows.Input;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml.Media;
 using PixelForge.Presentation.Localization;
 using PixelForge.Presentation.Services;
 
 namespace PixelForge.Presentation.ViewModels;
 
-public sealed class NotificationHistoryItem
+// PRE-05/06: the underlying AppNotification is retained and every display
+// string is (re)derived from its source/factories exactly once in
+// RefreshLocalization. The XAML binds these properties directly with no
+// Localize converter, so nothing is translated twice and a language switch
+// rebuild/refresh re-localizes from source.
+public sealed partial class NotificationHistoryItem : ObservableObject
 {
+    private readonly AppNotification _notification;
+    private readonly bool _hasAction;
+
     public NotificationHistoryItem(AppNotification notification, Brush accentBrush)
     {
+        _notification = notification;
         NotificationId = notification.Id;
-        Title = notification.Title;
-        Message = notification.Message;
         AccentBrush = accentBrush;
         Glyph = notification.Severity switch
         {
@@ -19,20 +29,56 @@ public sealed class NotificationHistoryItem
             NotificationSeverity.Error => "\uE783",
             _ => "\uE946"
         };
-        SeverityText = LocalizationService.T(notification.Severity.ToString());
-        TimeText = FormatRelative(notification.CreatedAt);
+        ActionId = notification.ActionId;
+        // Runtime-update actions are toast-only: installing from history
+        // could duplicate the install, so runtime items expose no action.
+        var isRuntimeUpdate = notification.ActionId is not null &&
+            (string.Equals(notification.ActionId, "sd-runtime-update", StringComparison.Ordinal) ||
+             notification.ActionId.StartsWith("sd-runtime-update:", StringComparison.Ordinal));
+        _hasAction = !isRuntimeUpdate && notification.Action is not null &&
+            !string.IsNullOrWhiteSpace(notification.ActionLabelSource);
+        if (_hasAction)
+        {
+            var action = notification.Action!;
+            ActionCommand = new RelayCommand(() =>
+            {
+                try { action(); }
+                catch { /* History actions must never crash the shell. */ }
+            });
+        }
+        RefreshLocalization();
+    }
+
+    public void RefreshLocalization()
+    {
+        // Title/Message invoke the notification's deferred factory (or a
+        // single T of its source) - localized exactly once, here.
+        Title = _notification.Title;
+        Message = _notification.Message;
+        SeverityText = LocalizationService.T(_notification.Severity.ToString());
+        TimeText = FormatRelative(_notification.CreatedAt);
+        // AccessibleName is composed from already-localized parts; F
+        // localizes only its template, so this stays single-localization.
         AccessibleName = LocalizationService.F("{0}: {1}. {2}. {3}",
             SeverityText, Title, Message, TimeText);
+        ActionLabel = _hasAction
+            ? LocalizationService.T(_notification.ActionLabelSource)
+            : null;
+        OnPropertyChanged("");
     }
 
     public Guid NotificationId { get; }
-    public string Title { get; }
-    public string Message { get; }
-    public string SeverityText { get; }
     public string Glyph { get; }
-    public string TimeText { get; }
     public Brush AccentBrush { get; }
-    public string AccessibleName { get; }
+    public string? ActionId { get; }
+    public ICommand? ActionCommand { get; }
+
+    [ObservableProperty] private string _title = "";
+    [ObservableProperty] private string _message = "";
+    [ObservableProperty] private string _severityText = "";
+    [ObservableProperty] private string _timeText = "";
+    [ObservableProperty] private string _accessibleName = "";
+    [ObservableProperty] private string? _actionLabel;
 
     private static string FormatRelative(DateTimeOffset time)
     {

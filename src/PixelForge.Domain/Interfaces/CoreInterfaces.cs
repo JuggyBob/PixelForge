@@ -6,7 +6,12 @@ public interface IProcessingEngine
 {
     string Id { get; }
     string DisplayName { get; }
-    MediaCategory[] Categories { get; }
+    /// <summary>
+    /// DOM-15: read-only category list (never a shared mutable array).
+    /// Implementations must return a list callers cannot mutate to affect
+    /// other consumers (a fresh array/list per call, or a frozen list).
+    /// </summary>
+    IReadOnlyList<MediaCategory> Categories { get; }
     Task<EngineCapability> ProbeAsync(CancellationToken cancellationToken = default);
     Task<MediaInfo?> TryInspectAsync(string path, MediaCategory? categoryHint = null, CancellationToken cancellationToken = default);
     Task<ValidationResult> ValidateAsync(ProcessingRequest request, CancellationToken cancellationToken = default);
@@ -129,7 +134,19 @@ public interface IAppPaths
 
 public interface ISettingsService
 {
+    /// <summary>
+    /// DOM-02 liveness contract: the LIVE settings object owned by the
+    /// service, not a snapshot. Mutations made outside
+    /// <see cref="UpdateAsync"/> race the service gate: UpdateAsync clones
+    /// under the gate and replaces the object, so a direct mutation landing
+    /// between clone and assignment is silently discarded, and a reader can
+    /// observe a half-applied multi-field mutation. Persist changes through
+    /// UpdateAsync; treat direct mutation as unsupported. (A clone-returning
+    /// getter is the settings-slice follow-up; documented here so the rule
+    /// is discoverable from the contract.)
+    /// </summary>
     AppSettings Settings { get; }
+    /// <summary>DOM-02: carries the same live <see cref="Settings"/> object; handlers must copy what they need synchronously and must not retain/mutate the payload outside the service gate.</summary>
     event EventHandler<AppSettings>? SettingsChanged;
     Task LoadAsync(CancellationToken cancellationToken = default);
     Task SaveAsync(CancellationToken cancellationToken = default);
@@ -173,4 +190,21 @@ public interface IOperationSettingsSerializer
 {
     string Serialize(OperationSettings settings);
     OperationSettings Deserialize(OperationKind operation, string json);
+
+    /// <summary>
+    /// Strict decode (RE-02): like <see cref="Deserialize"/> but WITHOUT the
+    /// catch-to-defaults fallback. Returns false (and sets
+    /// <paramref name="settings"/> to null) for an unknown operation,
+    /// malformed JSON, a JSON null/wrong-root payload, or semantically
+    /// invalid content (e.g. a wrong-typed property). Empty/whitespace JSON
+    /// matches <see cref="Deserialize"/> semantics: it yields the operation's
+    /// defaults and returns true for a known operation. The default
+    /// implementation returns false so existing implementations/test stubs
+    /// keep compiling unchanged; the production serializer overrides it.
+    /// </summary>
+    bool TryDeserializeStrict(OperationKind operation, string? json, out OperationSettings? settings)
+    {
+        settings = null;
+        return false;
+    }
 }

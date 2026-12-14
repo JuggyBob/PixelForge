@@ -1,5 +1,6 @@
 namespace PixelForge.Domain.Models;
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum ValidationSeverity
 {
     Info = 0,
@@ -28,19 +29,26 @@ public sealed record ValidationIssue
 public sealed record ValidationResult
 {
     public IReadOnlyList<ValidationIssue> Issues { get; init; } = [];
-    public bool IsValid => Issues.All(i => i.Severity != ValidationSeverity.Error);
-    public IReadOnlyList<ValidationIssue> Errors => Issues.Where(i => i.Severity == ValidationSeverity.Error).ToList();
-    public IReadOnlyList<ValidationIssue> Warnings => Issues.Where(i => i.Severity == ValidationSeverity.Warning).ToList();
+
+    // DOM-14: null-safe throughout — a JSON-null Issues list or null elements
+    // (hand-edited/foreign payloads) degrade to "no issues" instead of
+    // throwing inside validation summaries.
+    private IReadOnlyList<ValidationIssue> SafeIssues => Issues ?? [];
+
+    public bool IsValid => SafeIssues.All(i => i is null || i.Severity != ValidationSeverity.Error);
+    public IReadOnlyList<ValidationIssue> Errors => SafeIssues.Where(i => i?.Severity == ValidationSeverity.Error).ToList();
+    public IReadOnlyList<ValidationIssue> Warnings => SafeIssues.Where(i => i?.Severity == ValidationSeverity.Warning).ToList();
     public string Summary => IsValid
         ? (Warnings.Count == 0 ? "Ready to process" : $"{Warnings.Count} warning{(Warnings.Count == 1 ? "" : "s")}")
-        : Errors[0].Message;
+        : Errors.FirstOrDefault(i => !string.IsNullOrWhiteSpace(i?.Message))?.Message ?? "Validation failed";
 
     public static ValidationResult Success(params ValidationIssue[] issues) => new() { Issues = issues };
     public static ValidationResult Failure(string code, string message, string? details = null) =>
         new() { Issues = [ValidationIssue.Error(code, message, details: details)] };
 
-    public ValidationResult Merge(ValidationResult other) =>
-        new() { Issues = Issues.Concat(other.Issues).ToList() };
+    /// <summary>DOM-14: null-safe — a null argument or null Issues lists merge as empty.</summary>
+    public ValidationResult Merge(ValidationResult? other) =>
+        new() { Issues = SafeIssues.Concat(other?.SafeIssues ?? []).Where(i => i is not null).ToList() };
 }
 
 public sealed record VerificationResult

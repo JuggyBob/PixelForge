@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace PixelForge.Domain.Capabilities;
 
 public static class CompatibilityMatrix
@@ -21,6 +23,7 @@ public static class CompatibilityMatrix
         ["webm"] = new(StringComparer.OrdinalIgnoreCase) { "opus", "vorbis" },
         ["avi"] = new(StringComparer.OrdinalIgnoreCase) { "mp3", "pcm_s16le" },
         ["gif"] = new(StringComparer.OrdinalIgnoreCase) { },
+        ["mka"] = new(StringComparer.OrdinalIgnoreCase) { "aac", "mp3", "flac", "opus", "vorbis", "pcm_s16le", "alac" },
         ["mp3"] = new(StringComparer.OrdinalIgnoreCase) { "mp3" },
         ["wav"] = new(StringComparer.OrdinalIgnoreCase) { "pcm_s16le" },
         ["flac"] = new(StringComparer.OrdinalIgnoreCase) { "flac" },
@@ -29,23 +32,48 @@ public static class CompatibilityMatrix
         ["opus"] = new(StringComparer.OrdinalIgnoreCase) { "opus" }
     };
 
-    public static bool IsVideoCodecCompatible(string containerId, string codecId) =>
-        VideoStreams.TryGetValue(containerId, out var set) && set.Contains(codecId);
+    // DOM-03: null/empty/unknown containers are never compatible and never
+    // throw; ids are trimmed before lookup.
+    public static bool IsVideoCodecCompatible(string? containerId, string? codecId)
+    {
+        var container = CatalogLookup.NormalizeId(containerId);
+        var codec = CatalogLookup.NormalizeId(codecId);
+        return container is not null && codec is not null &&
+               VideoStreams.TryGetValue(container, out var set) && set.Contains(codec);
+    }
 
-    public static bool IsAudioCodecCompatible(string containerId, string codecId) =>
-        AudioStreams.TryGetValue(containerId, out var set) && set.Contains(codecId);
+    public static bool IsAudioCodecCompatible(string? containerId, string? codecId)
+    {
+        var container = CatalogLookup.NormalizeId(containerId);
+        var codec = CatalogLookup.NormalizeId(codecId);
+        return container is not null && codec is not null &&
+               AudioStreams.TryGetValue(container, out var set) && set.Contains(codec);
+    }
 
     public static bool CanCopyVideo(string containerId, string codecId) => IsVideoCodecCompatible(containerId, codecId);
 
     public static bool CanCopyAudio(string containerId, string codecId) => IsAudioCodecCompatible(containerId, codecId);
 
-    public static IReadOnlySet<string> GetCompatibleVideoCodecs(string containerId) =>
-        VideoStreams.TryGetValue(containerId, out var set) ? set : new HashSet<string>();
+    // DOM-04: never hand out the live static sets; callers receive a frozen
+    // copy they cannot cast back to a mutable HashSet and use to corrupt the
+    // process-wide matrix. Unknown/null containers get an empty frozen set.
+    public static IReadOnlySet<string> GetCompatibleVideoCodecs(string? containerId)
+    {
+        var container = CatalogLookup.NormalizeId(containerId);
+        return container is not null && VideoStreams.TryGetValue(container, out var set)
+            ? set.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+            : FrozenSet<string>.Empty;
+    }
 
-    public static IReadOnlySet<string> GetCompatibleAudioCodecs(string containerId) =>
-        AudioStreams.TryGetValue(containerId, out var set) ? set : new HashSet<string>();
+    public static IReadOnlySet<string> GetCompatibleAudioCodecs(string? containerId)
+    {
+        var container = CatalogLookup.NormalizeId(containerId);
+        return container is not null && AudioStreams.TryGetValue(container, out var set)
+            ? set.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+            : FrozenSet<string>.Empty;
+    }
 
-    public static string GetDefaultVideoCodec(string containerId) => containerId.ToLowerInvariant() switch
+    public static string GetDefaultVideoCodec(string? containerId) => (CatalogLookup.NormalizeId(containerId) ?? "").ToLowerInvariant() switch
     {
         "webm" => "vp9",
         "avi" => "mpeg4",
@@ -53,7 +81,7 @@ public static class CompatibilityMatrix
         _ => "h264"
     };
 
-    public static string GetDefaultAudioCodec(string containerId) => containerId.ToLowerInvariant() switch
+    public static string GetDefaultAudioCodec(string? containerId) => (CatalogLookup.NormalizeId(containerId) ?? "").ToLowerInvariant() switch
     {
         "webm" => "opus",
         "ogg" => "vorbis",
@@ -67,10 +95,19 @@ public static class CompatibilityMatrix
         _ => "aac"
     };
 
-    public static bool ContainerSupportsAudio(string containerId) =>
-        !string.Equals(containerId, "gif", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// True only for known audio-capable containers (DOM-03). Null, empty and
+    /// unknown containers return false: a capability predicate must fail
+    /// closed, not default to true.
+    /// </summary>
+    public static bool ContainerSupportsAudio(string? containerId)
+    {
+        var container = CatalogLookup.NormalizeId(containerId);
+        return container is not null &&
+               AudioStreams.TryGetValue(container, out var set) && set.Count > 0;
+    }
 
-    public static bool ContainerSupportsSubtitles(string containerId) => containerId.ToLowerInvariant() switch
+    public static bool ContainerSupportsSubtitles(string? containerId) => (CatalogLookup.NormalizeId(containerId) ?? "").ToLowerInvariant() switch
     {
         "mp4" => true,
         "mkv" => true,
@@ -81,7 +118,7 @@ public static class CompatibilityMatrix
         _ => false
     };
 
-    public static bool ContainerSupportsChapters(string containerId) => containerId.ToLowerInvariant() switch
+    public static bool ContainerSupportsChapters(string? containerId) => (CatalogLookup.NormalizeId(containerId) ?? "").ToLowerInvariant() switch
     {
         "mp4" => true,
         "mkv" => true,
@@ -92,8 +129,8 @@ public static class CompatibilityMatrix
         _ => false
     };
 
-    public static bool ContainerSupportsFastStart(string containerId) =>
-        containerId.Equals("mp4", StringComparison.OrdinalIgnoreCase) ||
-        containerId.Equals("mov", StringComparison.OrdinalIgnoreCase) ||
-        containerId.Equals("m4a", StringComparison.OrdinalIgnoreCase);
+    public static bool ContainerSupportsFastStart(string? containerId) =>
+        string.Equals(CatalogLookup.NormalizeId(containerId), "mp4", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(CatalogLookup.NormalizeId(containerId), "mov", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(CatalogLookup.NormalizeId(containerId), "m4a", StringComparison.OrdinalIgnoreCase);
 }

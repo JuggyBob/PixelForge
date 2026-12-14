@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using PixelForge.Application.Models;
 using PixelForge.Composition;
+using PixelForge.Domain.Capabilities;
 using PixelForge.Domain.Interfaces;
 using PixelForge.Domain.Models;
 using PixelForge.Presentation.Localization;
@@ -17,6 +18,10 @@ public partial class App : Microsoft.UI.Xaml.Application
 {
     private static Mutex? _singleInstanceMutex;
     private static bool _ownsMutex;
+    // PRE-34: retained so ShutdownAsync can unsubscribe the settings
+    // handler before the provider is disposed.
+    private static ISettingsService? _settingsServiceSource;
+    private static EventHandler<AppSettings>? _settingsChangedHandler;
     private bool _runtimeStarted;
 
     public App()
@@ -44,10 +49,33 @@ public partial class App : Microsoft.UI.Xaml.Application
             userScope = Environment.UserName;
         }
 
-        _singleInstanceMutex = new Mutex(true,
-            @"Local\PixelForge.Desktop.SingleInstance." + userScope.Replace('\\', '_'), out var createdNew);
-        _ownsMutex = createdNew;
-        if (!createdNew)
+        // Single-instance guard. Acquire via WaitOne(0) rather than the
+        // initially-owned constructor: if a previous instance crashed while
+        // holding the mutex, WaitOne surfaces AbandonedMutexException with
+        // ownership transferred to us, and we simply continue as the primary
+        // instance (PRE-01). The guard is best-effort: any failure here must
+        // never escape OnLaunched (that produced a headless zombie process).
+        try
+        {
+            _singleInstanceMutex = new Mutex(false,
+                @"Local\PixelForge.Desktop.SingleInstance." + userScope.Replace('\\', '_'), out _);
+            try
+            {
+                _ownsMutex = _singleInstanceMutex.WaitOne(0);
+            }
+            catch (AbandonedMutexException)
+            {
+                _ownsMutex = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("Single-instance mutex unavailable; continuing without the guard: " + ex.Message);
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+            _ownsMutex = true;
+        }
+        if (!_ownsMutex)
         {
             await ShellActivationService.SendToRunningInstanceAsync(commandArgs);
             Exit();
@@ -58,31 +86,7 @@ public partial class App : Microsoft.UI.Xaml.Application
         {
             var services = new ServiceCollection();
             services.AddPixelForge();
-            services.AddSingleton<IThemeService, ThemeService>();
-            services.AddSingleton<MotionService>();
-            services.AddSingleton<INavigationService, NavigationService>();
-            services.AddSingleton<IDialogService, DialogService>();
-            services.AddSingleton<IFilePickerService, FilePickerService>();
-            services.AddSingleton<INotificationService, NotificationService>();
-            services.AddSingleton<IDownloadActivityService, DownloadActivityService>();
-            services.AddSingleton<IModelPanelService, ModelPanelService>();
-            services.AddSingleton<IWaveformService, WaveformService>();
-            services.AddSingleton<JobNotificationCoordinator>();
-            services.AddSingleton<ShellPage>();
-            services.AddSingleton<MainWindow>();
-            services.AddTransient<HomeViewModel>();
-            services.AddSingleton<ConverterStagingSession>();
-            services.AddTransient<ConverterViewModel>();
-            services.AddTransient<PipelinesViewModel>();
-            services.AddTransient<MediaToolsViewModel>();
-            services.AddTransient<WatchFoldersViewModel>();
-            services.AddTransient<UpscalerViewModel>();
-            services.AddTransient<VideoUpscalerViewModel>();
-            services.AddSingleton<OcrViewModel>();
-            services.AddTransient<QueueViewModel>();
-            services.AddTransient<HistoryViewModel>();
-            services.AddTransient<SettingsViewModel>();
-            services.AddSingleton<ModelManagerViewModel>();
+            AddPresentationServices(services);
             Services = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = false });
 
             var settings = Services.GetRequiredService<ISettingsService>();
@@ -106,8 +110,9 @@ public partial class App : Microsoft.UI.Xaml.Application
 
             var theme = Services.GetRequiredService<IThemeService>();
             theme.Apply(settings.Settings);
-            settings.SettingsChanged += (_, updated) =>
+            EventHandler<AppSettings> settingsHandler = (_, updated) =>
             {
+                if (IsClosing) return;
                 var dispatcher = MainWindow?.DispatcherQueue;
                 if (dispatcher is null || dispatcher.HasThreadAccess)
                 {
@@ -118,12 +123,25 @@ public partial class App : Microsoft.UI.Xaml.Application
                     dispatcher.TryEnqueue(() => ApplySettings(updated));
                 }
             };
+            _settingsServiceSource = settings;
+            _settingsChangedHandler = settingsHandler;
+            settings.SettingsChanged += settingsHandler;
 
             void ApplySettings(AppSettings updated)
             {
-                theme.Apply(updated);
-                Services.GetRequiredService<IAppLogger>().Initialize(
-                    Services.GetRequiredService<IAppPaths>().LogsDirectory, updated.Processing.LogLevel);
+                // PRE-34: never apply against a closing app / disposed
+                // provider (late SettingsChanged during shutdown).
+                if (IsClosing) return;
+                try
+                {
+                    theme.Apply(updated);
+                    Services.GetRequiredService<IAppLogger>().Initialize(
+                        Services.GetRequiredService<IAppPaths>().LogsDirectory, updated.Processing.LogLevel);
+                }
+                catch
+                {
+                    // Provider may already be disposed during shutdown.
+                }
             }
 
             MainWindow = Services.GetRequiredService<MainWindow>();
@@ -132,12 +150,21 @@ public partial class App : Microsoft.UI.Xaml.Application
             Services.GetRequiredService<IAppLogger>().LogInformation(
                 $"Startup: window activated at {StartupClock.Elapsed.TotalMilliseconds:0.0} ms");
             _ = Task.Run(LocalizationService.WarmupPatterns);
-            ShellActivationService.StartServer(forwarded =>
-                MainWindow?.DispatcherQueue.TryEnqueue(async () => await HandleShellActivationAsync(forwarded)));
+            // Queue this instance's command-line activation before opening
+            // the pipe server. ShellPage keeps activations in a FIFO queue
+            // and deduplicates the same verb+paths arriving via both the
+            // command line and a forwarded pipe activation during startup.
             if (commandArgs.Length > 0)
                 _ = HandleShellActivationAsync(commandArgs);
+            ShellActivationService.StartServer(forwarded =>
+                MainWindow?.DispatcherQueue.TryEnqueue(async () => await HandleShellActivationAsync(forwarded)),
+                message =>
+                {
+                    try { Services?.GetService<IAppLogger>()?.LogWarning(message); } catch { }
+                });
             if (settings.Settings.Updates.CheckOnStartup)
                 QueueStartupUpdateCheck();
+            QueueSdRuntimeUpdateCheck();
             var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
                 async () => await InitializeRuntimeAsync());
@@ -171,8 +198,56 @@ public partial class App : Microsoft.UI.Xaml.Application
                     }
                 }
             };
+            // PRE-35: closing the startup-error window must run the normal
+            // shutdown path (provider disposal, mutex release) and exit,
+            // instead of leaving a zombie holding the single-instance guard.
+            errorWindow.Closed += async (_, _) =>
+            {
+                try { await ShutdownAsync(); }
+                catch { }
+                finally { Exit(); }
+            };
             errorWindow.Activate();
         }
+    }
+
+    // X-03: presentation registrations grouped behind one named method.
+    // ServiceRegistration.AddPixelForge (Composition) owns
+    // infrastructure/composition registrations; this method owns the
+    // presentation-layer registrations. They cannot live in Composition
+    // (it cannot reference the WinUI app project), so the contract is:
+    // ConfigureServices calls AddPixelForge() then this method, together,
+    // keeping every lifetime in one place. The CLI uses AddPixelForge
+    // alone (headless, no presentation services).
+    private static void AddPresentationServices(IServiceCollection services)
+    {
+        services.AddSingleton<IThemeService, ThemeService>();
+        services.AddSingleton<MotionService>();
+        services.AddSingleton<INavigationService, NavigationService>();
+        services.AddSingleton<IDialogService, DialogService>();
+        services.AddSingleton<IFilePickerService, FilePickerService>();
+        services.AddSingleton<INotificationService, NotificationService>();
+        services.AddSingleton<IDownloadActivityService, DownloadActivityService>();
+        services.AddSingleton<IModelPanelService, ModelPanelService>();
+        services.AddSingleton<IWaveformService, WaveformService>();
+        services.AddSingleton<JobNotificationCoordinator>();
+        services.AddSingleton<ShellPage>();
+        services.AddSingleton<MainWindow>();
+        services.AddTransient<HomeViewModel>();
+        services.AddSingleton<ConverterStagingSession>();
+        services.AddTransient<ConverterViewModel>();
+        services.AddTransient<PipelinesViewModel>();
+        services.AddTransient<MediaToolsViewModel>();
+        services.AddTransient<WatchFoldersViewModel>();
+        services.AddTransient<UpscalerViewModel>();
+        services.AddTransient<AIImagesViewModel>();
+        services.AddTransient<HfBrowserViewModel>();
+        services.AddTransient<VideoUpscalerViewModel>();
+        services.AddSingleton<OcrViewModel>();
+        services.AddTransient<QueueViewModel>();
+        services.AddTransient<HistoryViewModel>();
+        services.AddTransient<SettingsViewModel>();
+        services.AddSingleton<ModelManagerViewModel>();
     }
 
     private static void QueueStartupUpdateCheck()
@@ -189,15 +264,163 @@ public partial class App : Microsoft.UI.Xaml.Application
                 if (result.Outcome != UpdateCheckOutcome.UpdateAvailable || result.Release is null) return;
                 if (string.Equals(settings.Settings.Updates.LastNotifiedVersion,
                         result.Release.Version, StringComparison.OrdinalIgnoreCase)) return;
-                await settings.UpdateAsync(s => s.Updates.LastNotifiedVersion = result.Release.Version);
-                MainWindow?.DispatcherQueue.TryEnqueue(() =>
+                // PRE-15: stamp only after the notification was actually
+                // queued; a failed enqueue must not suppress the update
+                // notice for this version forever.
+                var releaseVersion = result.Release.Version;
+                var enqueued = MainWindow?.DispatcherQueue.TryEnqueue(() =>
                     notifications.Notify("PixelForge update available",
-                        $"Version {result.Release.Version} is available. Open Settings > About to review it.",
-                        NotificationSeverity.Info));
+                        $"Version {releaseVersion} is available. Open Settings > About to review it.",
+                        NotificationSeverity.Info)) ?? false;
+                if (!enqueued) return;
+                await settings.UpdateAsync(s => s.Updates.LastNotifiedVersion = releaseVersion);
             }
             catch
             {
                 // The opt-in startup check must never disturb application startup.
+            }
+        });
+    }
+
+    private static void QueueSdRuntimeUpdateCheck()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var settings = Services?.GetService<ISettingsService>();
+                var notifications = Services?.GetService<INotificationService>();
+                var runtimeManager = Services?.GetService<ISdCppRuntimeManager>();
+                var updateService = Services?.GetService<ISdCppRuntimeUpdateService>();
+                var logger = Services?.GetService<IAppLogger>();
+                if (settings is null || notifications is null || runtimeManager is null || updateService is null) return;
+                if (!settings.Settings.StableDiffusion.CheckRuntimeUpdates) return;
+                if (runtimeManager.GetInstalled() is null) return;
+
+                var info = await updateService.CheckAsync();
+                if (info is null) return;
+                if (string.Equals(info.LatestTag,
+                        settings.Settings.StableDiffusion.LastNotifiedSdRuntimeTag,
+                        StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                var settingsService = settings;
+                var notificationService = notifications;
+                var runtime = runtimeManager;
+                var updates = updateService;
+
+                async Task InstallSdRuntimeUpdateAsync()
+                {
+                    var downloads = Services?.GetService<IDownloadActivityService>();
+                    const string activityId = "sd-runtime-update";
+                    try
+                    {
+                        downloads?.Update(activityId, "AI Images runtime", "Downloading", 0,
+                            "Downloading AI Images runtime update...", false, false, false, null, null, null);
+
+                        SdCppRuntimeDescriptor? descriptor;
+                        if (updates is SdCppRuntimeUpdateService concrete)
+                        {
+                            // The notification below names both backends when
+                            // this is an alternative-only update, so clicking
+                            // its Update action is the user's confirmation to
+                            // switch backends; without that confirmation
+                            // ToDescriptor refuses the switch.
+                            descriptor = concrete.ToDescriptor(info, allowAlternativeBackend: true);
+                        }
+                        else if (info.IsAlternativeBackendUpdate)
+                        {
+                            var template = SdCppRuntimeCatalog.Find(info.AlternativeBackendId);
+                            descriptor = template with
+                            {
+                                Version = info.LatestTag,
+                                DownloadUrl = info.DownloadUrl,
+                                FileSizeBytes = info.AssetSizeBytes,
+                                Sha256 = info.AssetSha256
+                            };
+                        }
+                        else
+                        {
+                            var installed = runtime.GetInstalled(info.BackendId) ?? runtime.GetInstalled();
+                            descriptor = installed?.Descriptor with
+                            {
+                                Version = info.LatestTag,
+                                DownloadUrl = info.DownloadUrl,
+                                FileSizeBytes = info.AssetSizeBytes,
+                                Sha256 = info.AssetSha256
+                            };
+                        }
+                        if (descriptor is null)
+                            throw new InvalidOperationException("No AI Images runtime descriptor is available for the update.");
+
+                        var progress = new Progress<SdCppRuntimeProgress>(p =>
+                        {
+                            try
+                            {
+                                downloads?.Update(activityId, "AI Images runtime", "Downloading",
+                                    p.Fraction * 100, $"{p.Stage} {p.Fraction * 100:0}%",
+                                    false, false, false, null, null, null);
+                            }
+                            catch { }
+                        });
+                        var result = await runtime.DownloadAsync(descriptor, progress);
+                        try { downloads?.Remove(activityId); } catch { }
+
+                        if (result.Success)
+                        {
+                            await settingsService.UpdateAsync(s =>
+                            {
+                                s.StableDiffusion.LastNotifiedSdRuntimeTag = info.LatestTag;
+                                if (info.IsAlternativeBackendUpdate)
+                                {
+                                    var preference = GpuBackendSelector.ToPreferenceValue(info.AlternativeBackendId) ??
+                                                     GpuBackendSelector.ToPreferenceValue(info.AssetName);
+                                    if (preference is not null)
+                                        s.StableDiffusion.RuntimeBackendPreference = preference;
+                                }
+                            });
+                            notificationService.Notify("AI Images runtime updated",
+                                $"stable-diffusion.cpp {info.LatestTag} is installed.",
+                                NotificationSeverity.Success);
+                        }
+                        else
+                        {
+                            notificationService.Notify("AI Images runtime update failed",
+                                result.Error ?? "The AI Images runtime download could not be completed.",
+                                NotificationSeverity.Warning, autoDismiss: false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        try { downloads?.Remove(activityId); } catch { }
+                        try { logger?.LogWarning($"AI Images runtime update install failed: {ex.Message}"); } catch { }
+                        notificationService.Notify("AI Images runtime update failed",
+                            "The AI Images runtime download could not be completed.",
+                            NotificationSeverity.Warning, autoDismiss: false);
+                    }
+                }
+
+                Action install = () => { _ = InstallSdRuntimeUpdateAsync(); };
+                // PRE-05: localize the alternative-backend message inside a
+                // deferred factory so the notification getter is the single
+                // localization point (no pre-F + getter double-T).
+                var latestTag = info.LatestTag;
+                var currentBackend = GpuBackendSelector.BackendDisplayName(info.BackendId);
+                var alternativeBackend = GpuBackendSelector.BackendDisplayName(info.AlternativeBackendId ?? info.AssetName);
+                notificationService.Notify("AI Images runtime update available",
+                    info.IsAlternativeBackendUpdate ? "" : $"stable-diffusion.cpp {latestTag} is available.",
+                    NotificationSeverity.Info, autoDismiss: false,
+                    actionLabel: "Update", action: install,
+                    actionId: $"sd-runtime-update:{info.LatestTag}",
+                    messageFactory: info.IsAlternativeBackendUpdate
+                        ? () => Loc.F("The latest sd.cpp release ({0}) has no build for your current {1} runtime. Download the {2} build instead, or keep your current runtime?",
+                            latestTag, currentBackend, alternativeBackend)
+                        : null);
+            }
+            catch (Exception ex)
+            {
+                try { Services?.GetService<IAppLogger>()?.LogWarning($"SD runtime update check failed: {ex.Message}"); } catch { }
+                // The background runtime update check must never block startup.
             }
         });
     }
@@ -218,15 +441,19 @@ public partial class App : Microsoft.UI.Xaml.Application
     private async Task InitializeRuntimeAsync()
     {
         if (_runtimeStarted) return;
-        _runtimeStarted = true;
-        var notifications = Services.GetRequiredService<INotificationService>();
-        var coordinator = Services.GetRequiredService<JobNotificationCoordinator>();
-        coordinator.Start();
-        var logger = Services.GetRequiredService<IAppLogger>();
-        logger.LogInformation("Startup: runtime initialization began at {Elapsed:0.0} ms",
-            StartupClock.Elapsed.TotalMilliseconds);
+        if (IsClosing) return;
+        INotificationService? notifications = null;
         try
         {
+            // PRE-33: resolution and Start() live inside the try so a
+            // disposed provider (launch-then-immediately-close) is caught
+            // here instead of escaping the async-void enqueue.
+            notifications = Services.GetRequiredService<INotificationService>();
+            var coordinator = Services.GetRequiredService<JobNotificationCoordinator>();
+            coordinator.Start();
+            var logger = Services.GetRequiredService<IAppLogger>();
+            logger.LogInformation("Startup: runtime initialization began at {Elapsed:0.0} ms",
+                StartupClock.Elapsed.TotalMilliseconds);
             var jobService = Services.GetRequiredService<IJobService>();
             await jobService.StartAsync();
             logger.LogInformation("Startup: queue and engines ready at {Elapsed:0.0} ms",
@@ -249,13 +476,20 @@ public partial class App : Microsoft.UI.Xaml.Application
             notifications.Notify("PixelForge is ready", "Processing engines and the queue are initialized.",
                 NotificationSeverity.Success);
             QueueLegacyLlamaRuntimeUpgrade(notifications, logger);
+            // PRE-33: only a completed runtime start latches the flag, so a
+            // failed attempt can be retried instead of never starting.
+            _runtimeStarted = true;
         }
         catch (Exception ex)
         {
-            Services.GetRequiredService<IAppLogger>().LogError(ex, "Runtime initialization failed");
-            notifications.Notify("Engine initialization failed",
-                "Open Settings → Diagnostics for details. Some conversion features may be unavailable.",
-                NotificationSeverity.Error, autoDismiss: false);
+            try { Services?.GetService<IAppLogger>()?.LogError(ex, "Runtime initialization failed"); } catch { }
+            try
+            {
+                notifications?.Notify("Engine initialization failed",
+                    "Open Settings → Diagnostics for details. Some conversion features may be unavailable.",
+                    NotificationSeverity.Error, autoDismiss: false);
+            }
+            catch { }
         }
     }
 
@@ -310,8 +544,19 @@ public partial class App : Microsoft.UI.Xaml.Application
         IsClosing = true;
         try
         {
+            if (_settingsServiceSource is not null && _settingsChangedHandler is not null)
+                _settingsServiceSource.SettingsChanged -= _settingsChangedHandler;
+        }
+        catch { }
+        _settingsServiceSource = null;
+        _settingsChangedHandler = null;
+        try
+        {
             var watch = Services?.GetService<IWatchFolderService>();
-            if (watch is not null) await watch.StopAsync();
+            // OP-01: flush pending pipeline-editor autosaves before tearing
+        // services down so edits inside the debounce window survive exit.
+        try { await PixelForge.Presentation.ViewModels.PipelineEditorViewModel.FlushLiveEditorsAsync(); } catch { }
+        if (watch is not null) await watch.StopAsync();
             var jobs = Services?.GetService<IJobService>();
             if (jobs is not null) await jobs.StopAsync();
         }

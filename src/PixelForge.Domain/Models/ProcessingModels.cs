@@ -17,16 +17,27 @@ public sealed record ProcessingRequest
 
 public sealed record ProcessingProgress
 {
+    /// <summary>
+    /// DOM-14: 0..1 progress fraction, with -1 as the indeterminate sentinel
+    /// (see <see cref="Indeterminate"/>). The <see cref="Percent"/> factory
+    /// clamps into 0..1; direct init values are NOT clamped — consumers
+    /// must treat any negative value as indeterminate and clamp anything
+    /// above 1 before binding/displaying.
+    /// </summary>
     public double Fraction { get; init; }
     public string? Message { get; init; }
     public string? Speed { get; init; }
     public double? EtaSeconds { get; init; }
     public int? CurrentFrame { get; init; }
     public int? TotalFrames { get; init; }
+    /// <summary>Base64 PNG of the latest step preview (sd.cpp "proj"
+    /// preview mode), when the server streams previews during sampling.
+    /// Transient UI state only; never persisted.</summary>
+    public string? PreviewImageBase64 { get; init; }
 
     public static ProcessingProgress Indeterminate(string? message = null) => new() { Fraction = -1, Message = message };
-    public static ProcessingProgress Percent(double fraction, string? message = null) =>
-        new() { Fraction = Math.Clamp(fraction, 0, 1), Message = message };
+    public static ProcessingProgress Percent(double fraction, string? message = null, string? previewBase64 = null) =>
+        new() { Fraction = Math.Clamp(fraction, 0, 1), Message = message, PreviewImageBase64 = previewBase64 };
 }
 
 public sealed record ProcessingResult
@@ -104,10 +115,14 @@ public sealed record FolderScanResult
     public bool Recursive { get; init; }
     public MediaCategory TargetCategory { get; init; } = MediaCategory.Image;
     public IReadOnlyList<ScannedFile> Files { get; init; } = [];
-    public IReadOnlyList<ScannedFile> IncludedFiles => Files.Where(f => f.IsSupported && f.IsValid).ToList();
+    // DOM-14: category check is part of the bucket contract, so the buckets
+    // partition Files for ANY producer (a supported+valid file detected in
+    // another category counts as ineligible, never as included).
+    public IReadOnlyList<ScannedFile> IncludedFiles => (Files ?? []).Where(f =>
+        f.IsSupported && f.IsValid && f.DetectedCategory == TargetCategory).ToList();
     public int DetectedCount => Files.Count;
     public int IncludedCount => IncludedFiles.Count;
-    public int IneligibleCount => Files.Count(f => f.DetectedCategory != TargetCategory && !f.IsSupported);
+    public int IneligibleCount => Files.Count(f => f.DetectedCategory != TargetCategory);
     public int UnsupportedCount => Files.Count(f =>
         f.DetectedCategory == TargetCategory && !f.IsSupported);
     public int InvalidCount => Files.Count(f => f.IsSupported && !f.IsValid);

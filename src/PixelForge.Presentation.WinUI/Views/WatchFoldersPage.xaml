@@ -64,9 +64,15 @@
                                         Command="{Binding BrowseOutputCommand}" />
                             </Grid>
                         </StackPanel>
+                        <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                  IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                  AutomationProperties.AutomationId="WatchUseInputFolder" />
+                        <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                  IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                  AutomationProperties.AutomationId="WatchHideGenerated" />
                         <StackPanel Spacing="4">
                             <TextBlock loc:Loc.Text="Operation" Style="{StaticResource CaptionTextStyle}" />
-                            <ComboBox ItemsSource="{Binding Operations}" SelectedItem="{Binding SelectedOperation, Mode=TwoWay}"
+                            <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding Operations}" SelectedItem="{Binding SelectedOperation, Mode=TwoWay}"
                                       DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                         </StackPanel>
                         <StackPanel Spacing="6" Visibility="{Binding IsVideoUpscale, Converter={StaticResource InverseBoolToVisibility}}">
@@ -77,14 +83,15 @@
                         <StackPanel Spacing="8" Visibility="{Binding IsUpscaleOperation, Converter={StaticResource BoolToVisibility}}">
                             <StackPanel Spacing="4" Visibility="{Binding IsTraditionalUpscale, Converter={StaticResource BoolToVisibility}}">
                                 <TextBlock loc:Loc.Text="Traditional algorithm" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding Algorithms}" SelectedItem="{Binding WatchAlgorithm, Mode=TwoWay}"
+                                <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding Algorithms}" SelectedItem="{Binding WatchAlgorithm, Mode=TwoWay}"
                                           DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                             </StackPanel>
                             <StackPanel Spacing="4" Visibility="{Binding IsAiUpscale, Converter={StaticResource BoolToVisibility}}">
                                 <TextBlock loc:Loc.Text="Image / frame model" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding ImageModels}" SelectedItem="{Binding SelectedWatchModel, Mode=TwoWay}"
+                                <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding ImageModels}" SelectedItem="{Binding SelectedWatchModel, Mode=TwoWay}"
                                           DisplayMemberPath="Name" HorizontalAlignment="Stretch" />
                                 <TextBlock Text="{Binding SelectedWatchModel.Status, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" />
+                                <TextBlock Text="{Binding SelectedWatchModel.MetadataDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 <Button loc:Loc.Content="Manage models…" Style="{StaticResource SecondaryButtonStyle}"
                                         Command="{Binding ManageImageModelsCommand}" />
                             </StackPanel>
@@ -92,20 +99,21 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Scale" Style="{StaticResource CaptionTextStyle}" />
-                                    <ComboBox ItemsSource="{Binding Scales}" SelectedItem="{Binding WatchScale, Mode=TwoWay}"
+                                    <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding Scales}" SelectedItem="{Binding WatchScale, Mode=TwoWay}"
                                               DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Spacing="4">
                                     <TextBlock loc:Loc.Text="Provider" Style="{StaticResource CaptionTextStyle}" />
-                                    <ComboBox ItemsSource="{Binding Providers}" SelectedItem="{Binding WatchProvider, Mode=TwoWay}"
+                                    <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding Providers}" SelectedItem="{Binding WatchProvider, Mode=TwoWay}"
                                               DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                             </Grid>
                             <StackPanel Spacing="6" Visibility="{Binding IsVideoUpscale, Converter={StaticResource BoolToVisibility}}">
                                 <TextBlock loc:Loc.Text="Interpolation model" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding InterpolationModels}" SelectedItem="{Binding SelectedWatchInterpolationModel, Mode=TwoWay}"
+                                <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding InterpolationModels}" SelectedItem="{Binding SelectedWatchInterpolationModel, Mode=TwoWay}"
                                           DisplayMemberPath="Name" HorizontalAlignment="Stretch" />
                                 <TextBlock Text="{Binding SelectedWatchInterpolationModel.Status, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" />
+                                <TextBlock Text="{Binding SelectedWatchInterpolationModel.MetadataDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 <Button loc:Loc.Content="Manage interpolation models…" Style="{StaticResource SecondaryButtonStyle}"
                                         Command="{Binding ManageInterpolationModelsCommand}" />
                                 <ToggleSwitch loc:Loc.Header="Enable frame interpolation" IsOn="{Binding WatchEnableInterpolation, Mode=TwoWay}" />
@@ -126,7 +134,7 @@
                         </StackPanel>
                         <StackPanel Spacing="4" Visibility="{Binding IsAudioCategory, Converter={StaticResource BoolToVisibility}}">
                             <TextBlock loc:Loc.Text="Audio bitrate" Style="{StaticResource CaptionTextStyle}" />
-                            <ComboBox ItemsSource="{Binding AudioBitrates}" SelectedItem="{Binding SelectedAudioBitrate, Mode=TwoWay}"
+                            <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding AudioBitrates}" SelectedItem="{Binding SelectedAudioBitrate, Mode=TwoWay}"
                                       DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                         </StackPanel>
                         <ToggleSwitch loc:Loc.Header="Include subfolders" IsOn="{Binding IncludeSubdirectories, Mode=TwoWay}" />
@@ -236,13 +244,10 @@
                                             </Button>
                                         </StackPanel>
                                     </Grid>
-                                    <ScrollViewer x:Name="EditorClip" Margin="0,8,0,0"
-                                                  Height="0" Opacity="0" Visibility="Collapsed"
-                                                  HorizontalScrollBarVisibility="Disabled"
-                                                  VerticalScrollBarVisibility="Disabled"
-                                                  Loaded="EditorClip_Loaded" Unloaded="EditorClip_Unloaded">
-                                    <Border Padding="12" CornerRadius="8"
-                                            Background="{ThemeResource SubtleSurfaceBrush}">
+                                    <Border x:Name="EditorClip" Margin="0,8,0,0" Padding="12" CornerRadius="8"
+                                            Background="{ThemeResource SubtleSurfaceBrush}"
+                                            Height="0" Opacity="0" Visibility="Collapsed"
+                                            Loaded="EditorClip_Loaded" Unloaded="EditorClip_Unloaded">
                                         <StackPanel Spacing="8">
                                             <TextBlock loc:Loc.Text="Edit watch rule" FontSize="13" FontWeight="SemiBold" />
                                             <TextBox loc:Loc.Header="Rule name" Text="{Binding EditName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
@@ -258,28 +263,36 @@
                                                 <Button Grid.Column="1" loc:Loc.Content="Open" Style="{StaticResource SecondaryButtonStyle}"
                                                         VerticalAlignment="Bottom" Command="{Binding OpenOutputCommand}" />
                                             </Grid>
+                                            <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                                      IsChecked="{Binding EditUseInputFolder, Mode=TwoWay}"
+                                                      AutomationProperties.AutomationId="WatchRuleUseInputFolder" />
+                                            <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                                      IsChecked="{Binding EditHideGeneratedFiles, Mode=TwoWay}"
+                                                      AutomationProperties.AutomationId="WatchRuleHideGenerated" />
                                             <ToggleSwitch loc:Loc.Header="Include subfolders" IsOn="{Binding EditIncludeSubdirectories, Mode=TwoWay}" />
                                             <ToggleSwitch loc:Loc.Header="Ignore previously processed files" IsOn="{Binding EditIgnoreProcessed, Mode=TwoWay}" />
                                             <ToggleSwitch loc:Loc.Header="Enabled" IsOn="{Binding EditEnabled, Mode=TwoWay}" />
                                             <StackPanel Spacing="6" Visibility="{Binding IsUpscaleRule, Converter={StaticResource BoolToVisibility}}">
                                                 <StackPanel Spacing="4" Visibility="{Binding IsTraditionalUpscale, Converter={StaticResource BoolToVisibility}}">
                                                     <TextBlock loc:Loc.Text="Traditional algorithm" Style="{StaticResource CaptionTextStyle}" />
-                                                    <ComboBox ItemsSource="{Binding Algorithms}" SelectedItem="{Binding EditAlgorithm, Mode=TwoWay}"
+                                                    <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding Algorithms}" SelectedItem="{Binding EditAlgorithm, Mode=TwoWay}"
                                                               DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                                 </StackPanel>
                                                 <StackPanel Spacing="4" Visibility="{Binding IsAiUpscale, Converter={StaticResource BoolToVisibility}}">
                                                     <TextBlock loc:Loc.Text="Image / frame model" Style="{StaticResource CaptionTextStyle}" />
-                                                    <ComboBox ItemsSource="{Binding ImageModels}" SelectedItem="{Binding EditImageModel, Mode=TwoWay}"
+                                                    <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding ImageModels}" SelectedItem="{Binding EditImageModel, Mode=TwoWay}"
                                                               DisplayMemberPath="Name" HorizontalAlignment="Stretch" />
                                                     <TextBlock Text="{Binding EditImageModel.Status, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" />
+                                                    <TextBlock Text="{Binding EditImageModel.MetadataDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                                     <Button loc:Loc.Content="Manage models…" Style="{StaticResource SecondaryButtonStyle}"
                                                             Command="{Binding ManageImageModelsCommand}" />
                                                 </StackPanel>
                                                 <StackPanel Spacing="4" Visibility="{Binding IsVideoUpscale, Converter={StaticResource BoolToVisibility}}">
                                                     <TextBlock loc:Loc.Text="Interpolation model" Style="{StaticResource CaptionTextStyle}" />
-                                                    <ComboBox ItemsSource="{Binding InterpolationModels}" SelectedItem="{Binding EditInterpolationModel, Mode=TwoWay}"
+                                                    <ComboBox MaxDropDownHeight="320" ItemsSource="{Binding InterpolationModels}" SelectedItem="{Binding EditInterpolationModel, Mode=TwoWay}"
                                                               DisplayMemberPath="Name" HorizontalAlignment="Stretch" />
                                                     <TextBlock Text="{Binding EditInterpolationModel.Status, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" />
+                                                    <TextBlock Text="{Binding EditInterpolationModel.MetadataDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                                     <Button loc:Loc.Content="Manage interpolation models…" Style="{StaticResource SecondaryButtonStyle}"
                                                             Command="{Binding ManageInterpolationModelsCommand}" />
                                                 </StackPanel>
@@ -304,7 +317,6 @@
                                             </StackPanel>
                                         </StackPanel>
                                     </Border>
-                                    </ScrollViewer>
                                     </StackPanel>
                                 </DataTemplate>
                             </ListView.ItemTemplate>

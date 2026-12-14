@@ -14,6 +14,7 @@ public sealed class ThumbnailService : IThumbnailService
     private readonly ILogger<ThumbnailService> _logger;
     private readonly SemaphoreSlim _concurrency = new(3, 3);
     private int _cleanupCounter;
+    private int _cleanupRunning;
 
     public ThumbnailService(IEnumerable<IProcessingEngine> engines, IAppPaths paths, ILogger<ThumbnailService> logger)
     {
@@ -27,10 +28,28 @@ public sealed class ThumbnailService : IThumbnailService
     {
         if (!File.Exists(mediaPath)) return null;
         Directory.CreateDirectory(_paths.ThumbnailCacheDirectory);
-        if (Interlocked.Increment(ref _cleanupCounter) % 40 == 0) CleanupOldFiles();
+        // APP-JOB-22: cleanup runs off the caller thread (background, at most
+        // one at a time) so a sweep cannot add unbounded latency to an
+        // arbitrary thumbnail request or delete entries in-flight callers
+        // are about to return from under them on the caller's thread.
+        if (Interlocked.Increment(ref _cleanupCounter) % 40 == 0 &&
+            Interlocked.CompareExchange(ref _cleanupRunning, 1, 0) == 0)
+        {
+            _ = Task.Run(() =>
+            {
+                try { CleanupOldFiles(); }
+                finally { Volatile.Write(ref _cleanupRunning, 0); }
+            });
+        }
 
         var file = new FileInfo(mediaPath);
-        var key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|{maxSize}";
+        // APP-JOB-22: the cache key includes category and the engine that
+        // would produce the thumbnail, so the same path+size requested
+        // under a different category/engine cannot reuse the wrong PNG.
+        var engineId = category is MediaCategory.Audio or MediaCategory.Video
+            ? EngineIds.FFmpeg
+            : EngineIds.Images;
+        var key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|{category}|{engineId}|{maxSize}";
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24].ToLowerInvariant();
         var finalPath = Path.Combine(_paths.ThumbnailCacheDirectory, hash + ".png");
         if (File.Exists(finalPath) && new FileInfo(finalPath).Length > 0) return finalPath;

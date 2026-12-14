@@ -66,6 +66,9 @@ public sealed class PipelineSettingsEditor : StackPanel
 
     private static void RefreshLocalizedItems(DependencyObject root)
     {
+        if (root is TextBlock { Tag: ModelDescriptor descriptor } detail)
+            detail.Text = FormatModelDetail(descriptor);
+
         if (root is ComboBox combo)
         {
             var items = combo.ItemsSource as IEnumerable<object> ?? combo.Items;
@@ -101,6 +104,9 @@ public sealed class PipelineSettingsEditor : StackPanel
             case PipelineFieldKind.Text:
                 container.Children.Add(BuildTextBox(field, node, editor, value));
                 break;
+            case PipelineFieldKind.MultilineText:
+                container.Children.Add(BuildTextBox(field, node, editor, value, multiline: true));
+                break;
             case PipelineFieldKind.Integer:
             case PipelineFieldKind.Decimal:
                 container.Children.Add(BuildNumberBox(field, node, editor, value));
@@ -133,20 +139,36 @@ public sealed class PipelineSettingsEditor : StackPanel
     }
 
     private TextBox BuildTextBox(PipelineFieldDescriptor field, PipelineActionNodeViewModel node,
-        PipelineEditorViewModel editor, object? value)
+        PipelineEditorViewModel editor, object? value, bool multiline = false)
     {
         var box = new TextBox
         {
             Text = value?.ToString() ?? "",
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
+        if (multiline)
+        {
+            box.AcceptsReturn = true;
+            box.TextWrapping = TextWrapping.Wrap;
+            box.MinHeight = 72;
+        }
         if (field.Placeholder is not null) Loc.SetPlaceholder(box, field.Placeholder);
         Loc.SetAutomationName(box, field.LabelKey);
         AutomationProperties.SetAutomationId(box, "PipelineField_" + field.PropertyName);
-        box.GotFocus += (_, _) => editor.RecordSettingChange(node, field.PropertyName);
+        // OP-10: record undo on the FIRST actual change in a focus
+        // session, not on GotFocus - focusing without editing must not
+        // push a no-op undo step.
+        var undoRecorded = false;
+        box.GotFocus += (_, _) => undoRecorded = false;
         box.TextChanged += (_, _) =>
         {
             if (_initializing) return;
+            if (!undoRecorded)
+            {
+                editor.RecordSettingChange(node, field.PropertyName);
+                undoRecorded = true;
+            }
+
             SetProperty(node.Settings, field.PropertyName, box.Text);
             node.NotifySettingsChanged();
         };
@@ -176,10 +198,17 @@ public sealed class PipelineSettingsEditor : StackPanel
 
         Loc.SetAutomationName(box, field.LabelKey);
         AutomationProperties.SetAutomationId(box, "PipelineField_" + field.PropertyName);
-        box.GotFocus += (_, _) => editor.RecordSettingChange(node, field.PropertyName);
+        // OP-10: record on first change per focus session, not GotFocus.
+        var undoRecorded = false;
+        box.GotFocus += (_, _) => undoRecorded = false;
         box.ValueChanged += (_, args) =>
         {
             if (_initializing) return;
+            if (!undoRecorded)
+            {
+                editor.RecordSettingChange(node, field.PropertyName);
+                undoRecorded = true;
+            }
             var property = node.Settings.GetType().GetProperty(field.PropertyName);
             if (property is null) return;
             object? converted;
@@ -357,11 +386,13 @@ public sealed class PipelineSettingsEditor : StackPanel
         return combo;
     }
 
-    private ComboBox BuildModelChoice(PipelineFieldDescriptor field, PipelineActionNodeViewModel node,
+    private UIElement BuildModelChoice(PipelineFieldDescriptor field, PipelineActionNodeViewModel node,
         PipelineEditorViewModel editor, object? value)
     {
-        var models = editor.Models.AvailableModels
+        var descriptors = editor.Models.AvailableModels
             .Where(m => field.ModelTask is null || m.Task == field.ModelTask)
+            .ToList();
+        var models = descriptors
             .Select(m => new Option<string>(m.Id, m.Name))
             .ToList();
         var current = value?.ToString() ?? "";
@@ -378,14 +409,56 @@ public sealed class PipelineSettingsEditor : StackPanel
         };
         Loc.SetAutomationName(combo, field.LabelKey);
         AutomationProperties.SetAutomationId(combo, "PipelineField_" + field.PropertyName);
+        var selectedId = (combo.SelectedItem as Option<string>)?.Value ?? current;
+        var selectedDescriptor = descriptors.FirstOrDefault(m =>
+            string.Equals(m.Id, selectedId, StringComparison.OrdinalIgnoreCase));
+        var detail = new TextBlock
+        {
+            Style = Microsoft.UI.Xaml.Application.Current.Resources.TryGetValue("CaptionTextStyle", out var style)
+                ? style as Style
+                : null,
+            TextWrapping = TextWrapping.Wrap,
+            Tag = selectedDescriptor,
+            Text = selectedDescriptor is null ? "" : FormatModelDetail(selectedDescriptor)
+        };
         combo.SelectionChanged += (_, _) =>
         {
+            if (combo.SelectedItem is Option<string> changed)
+            {
+                var descriptor = descriptors.FirstOrDefault(m =>
+                    string.Equals(m.Id, changed.Value, StringComparison.OrdinalIgnoreCase));
+                detail.Tag = descriptor;
+                detail.Text = descriptor is null ? "" : FormatModelDetail(descriptor);
+            }
             if (_initializing || combo.SelectedItem is not Option<string> selected) return;
             editor.RecordSettingChange(node, field.PropertyName);
             SetProperty(node.Settings, field.PropertyName, selected.Value);
             node.NotifySettingsChanged();
         };
-        return combo;
+        var container = new StackPanel { Spacing = 4 };
+        container.Children.Add(combo);
+        container.Children.Add(detail);
+        return container;
+    }
+
+    private static string FormatModelDetail(ModelDescriptor descriptor)
+    {
+        var parts = new List<string>();
+        if (descriptor.IsRecommended) parts.Add(Loc.T("Recommended"));
+        parts.Add(descriptor.Task switch
+        {
+            ModelTask.FrameInterpolation => Loc.T("Frame interpolation"),
+            ModelTask.ImageRestore => Loc.T("Restoration · 1×"),
+            ModelTask.ImageGeneration => Loc.T("Text-to-image"),
+            _ => $"{descriptor.ScaleFactor}×"
+        });
+        if (!string.IsNullOrWhiteSpace(descriptor.Architecture)) parts.Add(descriptor.Architecture);
+        if (!string.IsNullOrWhiteSpace(descriptor.IntendedUse)) parts.Add(descriptor.IntendedUse);
+        var tags = string.Join(" · ", descriptor.Tags);
+        if (!string.IsNullOrWhiteSpace(tags)) parts.Add(tags);
+        parts.Add(descriptor.DisplaySize);
+        if (!string.IsNullOrWhiteSpace(descriptor.LicenseName)) parts.Add(descriptor.LicenseName);
+        return string.Join(" · ", parts);
     }
 
     private ComboBox BuildOcrModelChoice(PipelineFieldDescriptor field, PipelineActionNodeViewModel node,

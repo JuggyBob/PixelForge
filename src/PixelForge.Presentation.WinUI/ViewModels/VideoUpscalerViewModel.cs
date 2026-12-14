@@ -36,7 +36,12 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
     private bool _disposed;
     private FolderScanResult? _lastScanResult;
 
-    public VideoUpscalerViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
+    private bool _queueing;
+
+        [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _useInputFolder;
+
+public VideoUpscalerViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
         IThumbnailService thumbnails, IFilePickerService filePicker, IJobService jobs, IModelManager models,
         IAppPaths paths, ISettingsService settings, INavigationService navigation, IModelPanelService modelPanel,
         IDialogService dialogs, INotificationService notifications, IAppLogger logger)
@@ -93,7 +98,7 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         foreach (var model in InterpolationModels) model.RefreshLocalization();
         UpdateModelStatusText();
         RefreshSummary();
-        if (SelectedProvider is not null) ProviderStatus = SelectedProvider.Detail;
+        if (SelectedProvider is not null) ProviderStatus = Loc.T(SelectedProvider.Detail);
         if (_lastScanResult is not null && !IsScanning)
             ScanSummary = LocalizationService.ScanSummary(_lastScanResult);
     }
@@ -355,6 +360,10 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task AddToQueueAsync()
     {
+        if (_queueing) return;
+        _queueing = true;
+        try
+        {
         if (Files.Count == 0)
         {
             await _dialogs.ShowMessageAsync("No videos to process", "Add at least one video first.");
@@ -373,7 +382,7 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         }
         if (EnableInterpolation && SelectedInterpolationModel?.IsInstalled != true)
         {
-            await PromptForModel();
+            await PromptForModel(interpolation: true);
             return;
         }
 
@@ -427,6 +436,12 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
             _logger.LogError(ex, "Could not enqueue video upscaling job");
             await _dialogs.ShowErrorAsync("Could not add the video", ex.Message, ex.ToString());
         }
+        }
+        finally
+        {
+            _queueing = false;
+            UpdateCanQueue();
+        }
     }
 
     public void ApplyDefaults()
@@ -463,12 +478,17 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         ScheduleValidation();
     }
 
-    private async Task PromptForModel()
+    // CAI-19: the Manage action must open the panel for the model that is
+    // actually missing: frame interpolation vs video upscaling.
+    private async Task PromptForModel(bool interpolation = false)
     {
         var manage = await _dialogs.ConfirmAsync("AI model required",
             "Install the required model before starting this video job. Open Model Management now?",
             "Manage models", "Cancel");
-        if (manage) _modelPanel.Show(ModelPanelFilter.VideoUpscaling);
+        if (manage)
+            _modelPanel.Show(interpolation
+                ? ModelPanelFilter.FrameInterpolation
+                : ModelPanelFilter.VideoUpscaling);
     }
 
     private JobRequest BuildRequest()
@@ -477,6 +497,8 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         var settings = new VideoUpscaleSettings
         {
             OutputDirectory = OutputDirectory,
+                HideOutputFiles = HideGeneratedFiles,
+            UseInputFolderAsOutput = UseInputFolder,
             CollisionPolicy = SelectedCollision?.Policy ?? CollisionPolicy.UniqueName,
             FileNameSuffix = FileNameSuffix,
             ContainerFormatId = "mp4",
@@ -518,26 +540,31 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         InterpolationModels.Clear();
         var installed = _models.InstalledModels.ToDictionary(m => m.Descriptor.Id, StringComparer.OrdinalIgnoreCase);
         foreach (var descriptor in _models.AvailableModels
-                     .Where(m => m.Task == ModelTask.ImageUpscale && m.SupportsVideoFrames)
+                     .Where(m => m.Task == ModelTask.ImageUpscale && m.SupportsVideoFrames && (m.IsDownloadable || installed.ContainsKey(m.Id)))
                      .OrderByDescending(m => installed.ContainsKey(m.Id)).ThenBy(m => m.SortOrder))
         {
             installed.TryGetValue(descriptor.Id, out var model);
             ImageModels.Add(new UpscaleModelItem(descriptor, model));
         }
         foreach (var descriptor in _models.AvailableModels
-                     .Where(m => m.Task == ModelTask.FrameInterpolation && m.SupportsVideoFrames)
+                     .Where(m => m.Task == ModelTask.FrameInterpolation && m.SupportsVideoFrames && (m.IsDownloadable || installed.ContainsKey(m.Id)))
                      .OrderByDescending(m => installed.ContainsKey(m.Id)).ThenBy(m => m.SortOrder))
         {
             installed.TryGetValue(descriptor.Id, out var model);
             InterpolationModels.Add(new UpscaleModelItem(descriptor, model));
         }
 
+        // CAI-18: prefer an installed model over hardcoded fallback ids.
         SelectedImageModel = ImageModels.FirstOrDefault(m => m.Id == previousImage && m.IsInstalled)
-                             ?? ImageModels.FirstOrDefault(m => m.Id == "realesrgan-x4plus") 
+                             ?? ImageModels.FirstOrDefault(m => m.IsInstalled)
+                             ?? ImageModels.FirstOrDefault(m => m.Id == "realesrgan-x4plus")
                              ?? ImageModels.FirstOrDefault();
         SelectedInterpolationModel = InterpolationModels.FirstOrDefault(m => m.Id == previousInterp && m.IsInstalled)
+                                     ?? InterpolationModels.FirstOrDefault(m => m.IsInstalled)
                                      ?? InterpolationModels.FirstOrDefault(m => m.Id == "rife-4.25-lite")
                                      ?? InterpolationModels.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedImageModel));
+        OnPropertyChanged(nameof(SelectedInterpolationModel));
         RefreshModelStatus();
         RefreshSummary();
         ScheduleValidation();
@@ -548,13 +575,15 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         Providers.Clear();
         Providers.Add(new ProviderChoice(ExecutionProviderKind.Auto, "Automatic (GPU when available)", true,
             "DirectML when available, otherwise CPU."));
-        foreach (var provider in _registry.ExecutionProviders.Where(p => p.Kind != ExecutionProviderKind.Vulkan))
+        // CAI-19: enumerate every registry provider (incl. Vulkan), like the Image Upscaler.
+        foreach (var provider in _registry.ExecutionProviders)
         {
             Providers.Add(new ProviderChoice(provider.Kind, provider.DisplayName, provider.IsAvailable,
                 provider.Details ?? ""));
         }
         SelectedProvider = Providers.FirstOrDefault(p => p.IsAvailable) ?? Providers.First();
-        ProviderStatus = SelectedProvider?.Detail ?? "";
+        OnPropertyChanged(nameof(SelectedProvider));
+        ProviderStatus = Loc.T(SelectedProvider?.Detail ?? "");
     }
 
     private void RefreshModelStatus()
@@ -571,9 +600,12 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         ScaleOptions.Clear();
         foreach (var option in scaleOptions) ScaleOptions.Add(option);
         SelectedScale = ScaleOptions.FirstOrDefault(o => o.Value == previousScale) ?? ScaleOptions.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedScale));
 
         OnPropertyChanged(nameof(ShowImageSettings));
         OnPropertyChanged(nameof(ShowInterpolationSettings));
+        OnPropertyChanged(nameof(SelectedImageModelDetail));
+        OnPropertyChanged(nameof(SelectedInterpolationModelDetail));
         UpdateCanQueue();
     }
 
@@ -596,6 +628,9 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
                 ? Loc.F("{0} · installed", SelectedInterpolationModel.Name)
                 : Loc.F("{0} · download required before queueing", SelectedInterpolationModel.Name);
     }
+
+    public string SelectedImageModelDetail => SelectedImageModel?.MetadataDetail ?? Loc.T("No model selected");
+    public string SelectedInterpolationModelDetail => SelectedInterpolationModel?.MetadataDetail ?? Loc.T("No model selected");
 
     public bool ShowImageSettings => EnableSuperResolution;
     public bool ShowInterpolationSettings => EnableInterpolation;
@@ -692,15 +727,16 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
     {
         var modelsReady = (!EnableSuperResolution || SelectedImageModel?.IsInstalled == true) &&
                           (!EnableInterpolation || SelectedInterpolationModel?.IsInstalled == true);
-        CanQueue = Files.Count > 0 && modelsReady && (EnableSuperResolution || EnableInterpolation) &&
+        CanQueue = !_queueing && Files.Count > 0 && modelsReady && (EnableSuperResolution || EnableInterpolation) &&
                    !IsScanning && !HasValidationErrors;
     }
 
     private void ScheduleValidation()
     {
         if (!_initialized) return;
+        // CAI-17: cancel only; never dispose a CTS whose token an
+        // in-flight validation may still hold.
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _validationCts = new CancellationTokenSource();
         _ = ValidateAfterDelayAsync(_validationCts.Token);
     }
@@ -728,7 +764,9 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         }
         finally
         {
-            IsValidating = false;
+            // CAI-17: only the still-current validation clears the flag.
+            if (_validationCts is not null && cancellationToken == _validationCts.Token)
+                IsValidating = false;
         }
     }
 
@@ -781,7 +819,10 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
             return;
         }
 
-        var item = e.Job.Items.FirstOrDefault(i => i.OutputPath is not null);
+        // CAI-27: terminal jobs leave the tracked set; "compare last" means
+        // the LAST completed item, not the first with any output path.
+        _trackedJobs.Remove(e.Job.Id);
+        var item = e.Job.Items.LastOrDefault(i => i.State == JobItemState.Completed && i.OutputPath is not null);
         if (e.Job.State == JobState.Completed && item?.OutputPath is not null)
         {
             LastInputPath = item.InputPath;
@@ -866,7 +907,7 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
 
     partial void OnSelectedProviderChanged(ProviderChoice? value)
     {
-        ProviderStatus = value?.Detail ?? "";
+        ProviderStatus = Loc.T(value?.Detail ?? "");
     }
 
     partial void OnSelectedCollisionChanged(CollisionOption? value) => ScheduleValidation();
@@ -880,7 +921,6 @@ public sealed partial class VideoUpscalerViewModel : ObservableObject, IDisposab
         _jobs.JobChanged -= OnJobChanged;
         _models.ModelsChanged -= OnModelsChanged;
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _previewCts?.Cancel();
         _previewCts?.Dispose();
     }

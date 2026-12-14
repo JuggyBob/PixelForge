@@ -118,7 +118,10 @@ public sealed partial class PipelineNodeControl : UserControl
         _collapseGhostHeight = 0;
         ExpandedContentHeight = 0;
         _node.PropertyChanged += OnNodePropertyChanged;
-        InputPort.Visibility = node.Kind == PipelineNodeKind.Input ? Visibility.Collapsed : Visibility.Visible;
+        InputPort.Visibility = node.Kind == PipelineNodeKind.Input ||
+                               node is PipelineActionNodeViewModel { Descriptor.IsSource: true }
+            ? Visibility.Collapsed
+            : Visibility.Visible;
         OutputPort.Visibility = node.Kind == PipelineNodeKind.Output ? Visibility.Collapsed : Visibility.Visible;
         ToolTipService.SetToolTip(OutputPort, Loc.T("Drag to connect"));
         Root.Width = node.IsExpanded ? 380 : 280;
@@ -602,6 +605,7 @@ public sealed partial class PipelineNodeControl : UserControl
         };
         recursive.Toggled += (_, _) =>
         {
+            _editor!.RecordUndo("input:recursive");
             node.Recursive = recursive.IsOn;
         };
         panel.Children.Add(recursive);
@@ -648,9 +652,17 @@ public sealed partial class PipelineNodeControl : UserControl
         folderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         folderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var directory = new TextBox { Text = node.Directory, HorizontalAlignment = HorizontalAlignment.Stretch };
-        directory.GotFocus += (_, _) => _editor!.RecordUndo("output:directory");
+        // OP-10: record on first change per focus session, not GotFocus.
+        var directoryUndoRecorded = false;
+        directory.GotFocus += (_, _) => directoryUndoRecorded = false;
         directory.TextChanged += (_, _) =>
         {
+            if (!directoryUndoRecorded)
+            {
+                _editor!.RecordUndo("output:directory");
+                directoryUndoRecorded = true;
+            }
+
             node.Directory = directory.Text;
         };
         var browse = new Button
@@ -671,8 +683,19 @@ public sealed partial class PipelineNodeControl : UserControl
 
         panel.Children.Add(FieldLabel("File name suffix"));
         var suffix = new TextBox { Text = node.FileNameSuffix, PlaceholderText = "_pipeline" };
-        suffix.GotFocus += (_, _) => _editor!.RecordUndo("output:suffix");
-        suffix.TextChanged += (_, _) => node.FileNameSuffix = suffix.Text;
+        // OP-10: record on first change per focus session, not GotFocus.
+        var suffixUndoRecorded = false;
+        suffix.GotFocus += (_, _) => suffixUndoRecorded = false;
+        suffix.TextChanged += (_, _) =>
+        {
+            if (!suffixUndoRecorded)
+            {
+                _editor!.RecordUndo("output:suffix");
+                suffixUndoRecorded = true;
+            }
+
+            node.FileNameSuffix = suffix.Text;
+        };
         panel.Children.Add(suffix);
 
         panel.Children.Add(FieldLabel("If a file already exists"));
@@ -699,7 +722,11 @@ public sealed partial class PipelineNodeControl : UserControl
             OnContent = Loc.T("Preserve folder structure"),
             OffContent = Loc.T("Preserve folder structure")
         };
-        structure.Toggled += (_, _) => node.PreserveFolderStructure = structure.IsOn;
+        structure.Toggled += (_, _) =>
+        {
+            _editor!.RecordUndo("output:structure");
+            node.PreserveFolderStructure = structure.IsOn;
+        };
         panel.Children.Add(structure);
 
         var keep = new ToggleSwitch
@@ -708,8 +735,38 @@ public sealed partial class PipelineNodeControl : UserControl
             OnContent = Loc.T("Keep intermediate files"),
             OffContent = Loc.T("Keep intermediate files")
         };
-        keep.Toggled += (_, _) => node.KeepIntermediateFiles = keep.IsOn;
+        keep.Toggled += (_, _) =>
+        {
+            _editor!.RecordUndo("output:keep-intermediate");
+            node.KeepIntermediateFiles = keep.IsOn;
+        };
         panel.Children.Add(keep);
+
+        var hide = new ToggleSwitch
+        {
+            IsOn = node.HideOutputFiles,
+            OnContent = Loc.T("Hide generated files"),
+            OffContent = Loc.T("Hide generated files")
+        };
+        hide.Toggled += (_, _) =>
+        {
+            _editor!.RecordUndo("output:hide");
+            node.HideOutputFiles = hide.IsOn;
+        };
+        panel.Children.Add(hide);
+
+        var sameFolder = new ToggleSwitch
+        {
+            IsOn = node.UseInputFolderAsOutput,
+            OnContent = Loc.T("Use output folder = input folder"),
+            OffContent = Loc.T("Use output folder = input folder")
+        };
+        sameFolder.Toggled += (_, _) =>
+        {
+            _editor!.RecordUndo("output:same-folder");
+            node.UseInputFolderAsOutput = sameFolder.IsOn;
+        };
+        panel.Children.Add(sameFolder);
 
         if (node.IsFolderOutput)
         {

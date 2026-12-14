@@ -68,6 +68,11 @@ public sealed record MediaFormat
     public string? TechnicalId { get; init; }
     public string? MuxerName { get; init; }
     public IReadOnlyList<string> Aliases { get; init; } = [];
+    /// <summary>DOM-10: every extension this format answers to (primary
+    /// <see cref="Extension"/> plus aliases such as .jpeg/.tiff/.heif),
+    /// populated by FormatDefinition.ToMediaFormat. Registry extension
+    /// lookup matches against this list, not just the primary extension.</summary>
+    public IReadOnlyList<string> KnownExtensions { get; init; } = [];
     public bool CanRead { get; init; }
     public bool CanWrite { get; init; }
     public bool SupportsAnimation { get; init; }

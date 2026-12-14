@@ -13,17 +13,17 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
+        <Grid Grid.Row="0" RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
             <StackPanel Spacing="3">
                 <TextBlock loc:Loc.Text="History" Style="{StaticResource PageTitleTextStyle}" AutomationProperties.AutomationId="HistoryTitle" />
                 <TextBlock loc:Loc.Text="A searchable local record of processed files — without storing copies of your media."
                            Style="{StaticResource PageSubtitleTextStyle}" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
                 <AutoSuggestBox x:Name="SearchBox" Width="270" Height="34" VerticalAlignment="Center"
                                 loc:Loc.Placeholder="Search history…" QueryIcon="Find"
                                 Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"

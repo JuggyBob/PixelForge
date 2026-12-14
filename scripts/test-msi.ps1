@@ -10,6 +10,17 @@ if ([string]::IsNullOrWhiteSpace($TestRoot)) {
     $TestRoot = Join-Path $root "artifacts\msi-test"
 }
 $TestRoot = [System.IO.Path]::GetFullPath($TestRoot)
+$artifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $root "artifacts"))
+$tempRoot = [System.IO.Path]::GetFullPath($env:TEMP)
+$trimmedRoot = $TestRoot.TrimEnd([char]92, [char]47)
+$artifactsPrefix = $artifactsRoot.TrimEnd([char]92, [char]47) + [char]92
+$tempPrefix = $tempRoot.TrimEnd([char]92, [char]47) + [char]92
+$underArtifacts = $trimmedRoot.StartsWith($artifactsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+$underTemp = $trimmedRoot.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+if (-not ($underArtifacts -or $underTemp)) {
+    throw "Refusing to recursively delete TestRoot outside the repo artifacts folder or %TEMP%: $TestRoot. Pass a -TestRoot under artifacts\\ or %TEMP%."
+}
+$TestRoot = $trimmedRoot
 $installDir = Join-Path $TestRoot "Pixel Forge MSI With Spaces"
 $logDir = Join-Path $TestRoot "logs"
 $dataDir = Join-Path $TestRoot "appdata"
@@ -27,7 +38,61 @@ function Test-RegKey([string]$key) {
     return $exists
 }
 
+function Resolve-ReparseChain {
+    # Resolve each existing component of the path, substituting LinkTarget
+    # for reparse points, and return the fully resolved absolute path.
+    # Non-existing trailing components are appended lexically.
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $pathRoot = [System.IO.Path]::GetPathRoot($fullPath)
+    $remainder = $fullPath.Substring($pathRoot.Length).TrimStart([char]92, [char]47)
+    $parts = if ($remainder) { @($remainder.Split([char]92, [char]47)) } else { @() }
+    $current = $pathRoot
+    foreach ($part in $parts) {
+        if ($part -eq "") { continue }
+        $candidate = Join-Path $current $part
+        if (Test-Path -LiteralPath $candidate) {
+            $candidateItem = Get-Item -LiteralPath $candidate -Force
+            if (($candidateItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -and $candidateItem.LinkTarget) {
+                $targetPath = [string]$candidateItem.LinkTarget
+                if ([System.IO.Path]::IsPathRooted($targetPath)) {
+                    $current = [System.IO.Path]::GetFullPath($targetPath)
+                } else {
+                    $current = [System.IO.Path]::GetFullPath((Join-Path (Split-Path $candidate -Parent) $targetPath))
+                }
+                continue
+            }
+        }
+        $current = $candidate
+    }
+    return $current
+}
+
+
+
+function Assert-SafeTestRootDeletion {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+
+    # BPR-R04: refuse to delete through a reparse point. The final component
+    # itself must not be a link, and the fully resolved chain must still sit
+    # under the resolved artifacts\ folder or resolved %TEMP%.
+    if (Test-Path -LiteralPath $PathToCheck) {
+        $finalItem = Get-Item -LiteralPath $PathToCheck -Force
+        if (($finalItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to recursively delete TestRoot because it is a reparse point: $PathToCheck (target: $($finalItem.LinkTarget)). Pass a real directory under artifacts\ or %TEMP%."
+        }
+    }
+    $resolvedPath = (Resolve-ReparseChain $PathToCheck).TrimEnd([char]92, [char]47)
+    $resolvedArtifacts = (Resolve-ReparseChain $artifactsRoot).TrimEnd([char]92, [char]47) + [char]92
+    $resolvedTemp = (Resolve-ReparseChain $tempRoot).TrimEnd([char]92, [char]47) + [char]92
+    if (-not ($resolvedPath.StartsWith($resolvedArtifacts, [System.StringComparison]::OrdinalIgnoreCase) -or $resolvedPath.StartsWith($resolvedTemp, [System.StringComparison]::OrdinalIgnoreCase))) {
+        throw "Refusing to recursively delete TestRoot: resolved path $resolvedPath (from $PathToCheck) is outside the repo artifacts folder and %TEMP%. Pass a -TestRoot under artifacts\ or %TEMP% that is not a junction/reparse escape."
+    }
+}
+
 if (-not (Test-Path $MsiPath)) { throw "MSI not found: $MsiPath" }
+Assert-SafeTestRootDeletion $TestRoot
 if (Test-Path $TestRoot) { Remove-Item $TestRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $installDir, $logDir, $dataDir | Out-Null
 
@@ -43,9 +108,11 @@ $install = Start-Process msiexec.exe -ArgumentList @(
 Check ($install.ExitCode -eq 0) "MSI install exited successfully ($($install.ExitCode))"
 Check (Test-Path (Join-Path $installDir "PixelForge.exe")) "GUI executable installed"
 Check (Test-Path (Join-Path $installDir "cli\pixelforge.exe")) "CLI executable installed"
-Check (Test-Path (Join-Path $installDir "cli\ppocrv6_small_dict.txt")) "CLI OCR dictionary installed"
+Check (Test-Path (Join-Path $installDir "cli\ocr\ppocrv6_small_dict.txt")) "CLI OCR dictionary installed"
+Check (Test-Path (Join-Path $installDir "ocr\ppocrv6_small_dict.txt")) "GUI OCR dictionary installed"
 Check (Test-Path (Join-Path $installDir "ffmpeg\ffmpeg.exe")) "FFmpeg bundled"
 Check (Test-Path (Join-Path $installDir "THIRD-PARTY-NOTICES.md")) "Third-party notices installed"
+Check (Test-Path (Join-Path $installDir "THIRD_PARTY_NOTICES.md")) "Root third-party notices installed"
 
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\PixelForge\PixelForge.lnk"
 Check (Test-Path $startMenu) "Start menu shortcut created"
@@ -71,7 +138,7 @@ Check (Test-RegKey "HKCU\Software\Classes\Directory\shell\PixelForgeFolder") "Ex
 $env:PIXELFORGE_DATA_DIR = $dataDir
 try {
     $version = & (Join-Path $installDir "cli\pixelforge.exe") --version 2>&1
-    Check ($LASTEXITCODE -eq 0 -and $version -match '2\.0') "CLI runs and reports version: $version"
+    Check ($LASTEXITCODE -eq 0 -and $version -match '2\.1') "CLI runs and reports version: $version"
 
     $cliOut = Join-Path $TestRoot "cli-out"
     $sample = Join-Path $root "testdata\fixtures\photo-exif-orientation.jpg"
@@ -134,4 +201,3 @@ if ($failures.Count -gt 0) {
 }
 
 Write-Host "MSI verification complete. Logs: $logDir" -ForegroundColor Green
-

@@ -11,19 +11,42 @@ public sealed class JobValidator
     private readonly ICapabilityRegistry _registry;
     private readonly IEnumerable<IProcessingEngine> _engines;
     private readonly IModelManager _models;
+    private readonly ISdImageModelManager _sdModels;
     private readonly IFileNameService _fileNames;
     private readonly IOutputPathService _outputPaths;
     private readonly ILogger<JobValidator> _logger;
+    // APP-JOB-16: optional inspector used when a caller supplies no MediaInfo
+    // (null through the legacy constructor kept for existing test harnesses;
+    // DI resolves the inspector overload below).
+    private readonly IMediaInspector? _inspector;
+
+    // Every engine id a caller may legitimately supply as an override
+    // (see EngineIds). Anything else can never be dispatched to a worker.
+    private static readonly HashSet<string> KnownEngineIds = new([
+        EngineIds.Images, EngineIds.FFmpeg, EngineIds.Upscaling, EngineIds.ImageTools,
+        EngineIds.FFmpegTools, EngineIds.VideoUpscaling, EngineIds.Ocr, EngineIds.Documents,
+        EngineIds.Archives, EngineIds.ImageGeneration
+    ], StringComparer.OrdinalIgnoreCase);
 
     public JobValidator(ICapabilityRegistry registry, IEnumerable<IProcessingEngine> engines, IModelManager models,
-        IFileNameService fileNames, IOutputPathService outputPaths, ILogger<JobValidator> logger)
+        ISdImageModelManager sdModels, IFileNameService fileNames, IOutputPathService outputPaths,
+        ILogger<JobValidator> logger)
     {
         _registry = registry;
         _engines = engines;
         _models = models;
+        _sdModels = sdModels;
         _fileNames = fileNames;
         _outputPaths = outputPaths;
         _logger = logger;
+    }
+
+    public JobValidator(ICapabilityRegistry registry, IEnumerable<IProcessingEngine> engines, IModelManager models,
+        ISdImageModelManager sdModels, IFileNameService fileNames, IOutputPathService outputPaths,
+        ILogger<JobValidator> logger, IMediaInspector inspector)
+        : this(registry, engines, models, sdModels, fileNames, outputPaths, logger)
+    {
+        _inspector = inspector;
     }
 
     public async Task<ValidationResult> ValidateAsync(JobRequest request, CancellationToken cancellationToken = default)
@@ -59,10 +82,30 @@ public sealed class JobValidator
             return new ValidationResult { Issues = issues };
         }
 
+        // A caller-supplied engine override must be a known engine id and
+        // must be the engine this operation requires. Without this check a
+        // bad override sails through validation, is persisted, and only
+        // fails later inside the worker's engine lookup. The normal path
+        // (no override) is unaffected. Comparison is case-insensitive;
+        // JobService's dispatch lookup matches case-insensitively too.
+        if (!string.IsNullOrWhiteSpace(request.EngineId))
+        {
+            if (!KnownEngineIds.Contains(request.EngineId))
+            {
+                issues.Add(ValidationIssue.Error("engine.override.unknown",
+                    $"The processing engine '{request.EngineId}' is not recognized.", "EngineId"));
+            }
+            else if (!string.Equals(request.EngineId, engineId, StringComparison.OrdinalIgnoreCase))
+            {
+                issues.Add(ValidationIssue.Error("engine.override.mismatch",
+                    $"The processing engine '{request.EngineId}' cannot run this operation. {EngineDisplayName(engineId)} is required.", "EngineId"));
+            }
+        }
+
         foreach (var input in request.Inputs)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ValidateInputBasics(input, request, issues);
+            await ValidateInputBasicsAsync(input, request, issues, cancellationToken);
         }
 
         switch (request.Operation)
@@ -102,6 +145,9 @@ public sealed class JobValidator
             case OperationKind.OcrDocument when request.Settings is OcrSettings ocr:
                 ValidateOcr(ocr, request, issues);
                 break;
+            case OperationKind.GenerateImage when request.Settings is ImageGenerationSettings generation:
+                await ValidateImageGenerationAsync(generation, request, issues, cancellationToken);
+                break;
             default:
                 issues.Add(ValidationIssue.Error("settings.type", "The job settings are not compatible with the operation."));
                 break;
@@ -112,7 +158,33 @@ public sealed class JobValidator
         return new ValidationResult { Issues = issues };
     }
 
-    private void ValidateInputBasics(JobInput input, JobRequest request, List<ValidationIssue> issues)
+    // APP-JOB-16: GenerateImage placeholder contract, explicit. Generation
+    // inputs are never user media to categorize: Create-mode callers seed
+    // content-free placeholder files (pipeline "*.gen.txt" seeds, or direct
+    // placeholders under a "gen-inputs" folder) whose content the engine
+    // ignores. Those (and only those) skip inspection/category checks.
+    // Every other GenerateImage input is a real init image and must inspect
+    // as a readable image below.
+    private static bool IsGenerationPlaceholder(string path)
+    {
+        if (Path.GetFileName(path).EndsWith(".gen.txt", StringComparison.OrdinalIgnoreCase))
+            return true;
+        try
+        {
+            var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+            return directory is not null &&
+                   directory.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                           StringSplitOptions.RemoveEmptyEntries)
+                       .Any(segment => string.Equals(segment, "gen-inputs", StringComparison.OrdinalIgnoreCase));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task ValidateInputBasicsAsync(JobInput input, JobRequest request, List<ValidationIssue> issues,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(input.Path))
         {
@@ -129,11 +201,62 @@ public sealed class JobValidator
             return;
         }
 
+        if (request.Operation == OperationKind.GenerateImage && IsGenerationPlaceholder(input.Path))
+            return;
+
+        // ArchiveCreate consumes the folder itself as input (no media
+        // category to inspect); keep the pre-existing acceptance for it.
+        if (request.Operation == OperationKind.ArchiveConvert &&
+            request.Settings is ArchiveConversionSettings { Action: ArchiveAction.Create } &&
+            Directory.Exists(input.Path))
+            return;
+
         var info = input.Info;
+        var inferred = false;
         if (info is null)
         {
-            issues.Add(ValidationIssue.Warning("input.uninspected", $"{Path.GetFileName(input.Path)} has not been inspected yet."));
-            return;
+            // APP-JOB-16: never trust a missing snapshot - inspect the file
+            // now so the category checks below run on real metadata instead
+            // of being skipped for pipeline/watch-style callers.
+            if (_inspector is not null)
+            {
+                try
+                {
+                    info = await _inspector.InspectAsync(input.Path, null, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Inspection during validation failed for {Path}", input.Path);
+                    info = null;
+                }
+            }
+
+            if (info is null)
+            {
+                // No inspector available (legacy harness construction): fall
+                // back to extension-based category inference so category
+                // checks still run; codec-dependent checks are skipped for
+                // inferred metadata (see the !inferred guards below).
+                var category = InferCategoryFromExtension(input.Path);
+                if (category is null)
+                {
+                    issues.Add(ValidationIssue.Warning("input.uninspected", $"{Path.GetFileName(input.Path)} has not been inspected yet."));
+                    return;
+                }
+
+                inferred = true;
+                info = new MediaInfo
+                {
+                    FilePath = input.Path,
+                    FileName = Path.GetFileName(input.Path),
+                    Extension = Path.GetExtension(input.Path),
+                    Category = category.Value
+                };
+            }
         }
 
         if (!info.IsReadable)
@@ -153,7 +276,7 @@ public sealed class JobValidator
                 issues.Add(ValidationIssue.Error("input.category",
                     $"{info.FileName} is an image. Choose Image conversion instead."));
                 break;
-            case OperationKind.AudioConvert when info.Category == MediaCategory.Video && info.AudioCodec is null:
+            case OperationKind.AudioConvert when info.Category == MediaCategory.Video && info.AudioCodec is null && !inferred:
                 issues.Add(ValidationIssue.Error("input.noaudio", $"{info.FileName} has no audio stream to extract."));
                 break;
             case OperationKind.VideoConvert when info.Category != MediaCategory.Video:
@@ -178,7 +301,7 @@ public sealed class JobValidator
             case OperationKind.AudioProcess when info.Category == MediaCategory.Image:
                 issues.Add(ValidationIssue.Error("input.category", $"{info.FileName} is an image, not audio."));
                 break;
-            case OperationKind.AudioProcess when info.Category == MediaCategory.Video && info.AudioCodec is null:
+            case OperationKind.AudioProcess when info.Category == MediaCategory.Video && info.AudioCodec is null && !inferred:
                 issues.Add(ValidationIssue.Error("input.noaudio", $"{info.FileName} has no audio stream."));
                 break;
             case OperationKind.ImageProcess when info.Category != MediaCategory.Image:
@@ -190,7 +313,47 @@ public sealed class JobValidator
             case OperationKind.VideoUpscale when info.Category != MediaCategory.Video:
                 issues.Add(ValidationIssue.Error("input.category", $"{info.FileName} is not a video."));
                 break;
+            case OperationKind.GenerateImage when info.Category != MediaCategory.Image:
+                // Placeholders returned earlier; anything reaching here is a
+                // real init image and must actually be an image.
+                issues.Add(ValidationIssue.Error("input.category", $"{info.FileName} is not an image. Generation placeholders (*.gen.txt) are seeded by the pipeline/AI Images flow."));
+                break;
+            case OperationKind.GenerateImage:
+                break;
         }
+    }
+
+    // Extension-only category guess used when no inspector is available.
+    private static MediaCategory? InferCategoryFromExtension(string path)
+    {
+        var extension = Path.GetExtension(path);
+        if (string.IsNullOrEmpty(extension)) return null;
+        foreach (var category in new[]
+                 {
+                     MediaCategory.Image, MediaCategory.Audio, MediaCategory.Video,
+                     MediaCategory.Document, MediaCategory.Ebook, MediaCategory.Archive
+                 })
+        {
+            if (FormatCatalog.GetInputExtensions(category).Contains(extension, StringComparer.OrdinalIgnoreCase))
+                return category;
+        }
+
+        return null;
+    }
+
+    // APP-JOB-17: subtitle formats are a closed whitelist (mirrors the
+    // FFmpegTools engine); validators reject anything else and resolvers
+    // fall back to "srt" rather than minting arbitrary extensions.
+    private static string NormalizeSubtitleFormatId(string? id)
+    {
+        var normalized = (id ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
+        return normalized is "srt" or "vtt" or "ass" ? normalized : "srt";
+    }
+
+    private static bool IsKnownSubtitleFormatId(string? id)
+    {
+        var normalized = (id ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
+        return normalized is "srt" or "vtt" or "ass";
     }
 
     private void ValidateImage(ImageConversionSettings settings, JobRequest request, List<ValidationIssue> issues)
@@ -322,9 +485,9 @@ public sealed class JobValidator
         if (container is null) return;
 
         var isGif = string.Equals(container.Id, "gif", StringComparison.OrdinalIgnoreCase);
-        var copyVideo = settings.VideoCodecId == FormatIds.Copy;
-        var copyAudio = settings.AudioCodecId == FormatIds.Copy;
-        var noAudio = settings.AudioCodecId == FormatIds.None;
+        var copyVideo = OperationSettings.IsStreamCopy(settings.VideoCodecId);
+        var copyAudio = OperationSettings.IsStreamCopy(settings.AudioCodecId);
+        var noAudio = OperationSettings.IsNoAudio(settings.AudioCodecId);
 
         if (isGif)
         {
@@ -629,6 +792,8 @@ public sealed class JobValidator
         {
             case ImageConversionSettings image:
                 return _registry.FindFormat(image.OutputFormatId, MediaCategory.Image)?.NormalizedExtension;
+            case ImageGenerationSettings generation:
+                return _registry.FindFormat(generation.OutputFormatId, MediaCategory.Image)?.NormalizedExtension;
             case AudioConversionSettings audio:
                 return _registry.FindFormat(audio.OutputFormatId, MediaCategory.Audio)?.NormalizedExtension;
             case VideoConversionSettings video:
@@ -658,7 +823,7 @@ public sealed class JobValidator
                 {
                     VideoToolOperation.Thumbnail => _registry.FindFormat(videoTool.ThumbnailFormatId, MediaCategory.Image)?.NormalizedExtension,
                     VideoToolOperation.ExtractAudio => _registry.FindFormat(videoTool.ExtractAudioFormatId, MediaCategory.Audio)?.NormalizedExtension,
-                    VideoToolOperation.Subtitles when videoTool.SubtitleMode == SubtitleToolMode.Extract => "." + videoTool.SubtitleFormatId,
+                    VideoToolOperation.Subtitles when videoTool.SubtitleMode is SubtitleToolMode.Extract or SubtitleToolMode.Convert => "." + NormalizeSubtitleFormatId(videoTool.SubtitleFormatId),
                     VideoToolOperation.Gif => ".gif",
                     _ => _registry.FindFormat(videoTool.ContainerFormatId, MediaCategory.Video)?.NormalizedExtension
                 };
@@ -746,9 +911,15 @@ public sealed class JobValidator
 
     private void ValidateArchive(ArchiveConversionSettings settings, JobRequest request, List<ValidationIssue> issues)
     {
-        var format = _registry.FindFormat(settings.OutputFormatId, MediaCategory.Archive);
-        if (format is null || !format.CanWrite)
-            issues.Add(ValidationIssue.Error("archive.format", "The selected archive format is not available."));
+        // APP-JOB-17: Extract writes a folder, not an archive file - its
+        // OutputFormatId is meaningless (PipelineValidator already skips it,
+        // and JobService resolves Extract to ("folder","")).
+        if (settings.Action != ArchiveAction.Extract)
+        {
+            var format = _registry.FindFormat(settings.OutputFormatId, MediaCategory.Archive);
+            if (format is null || !format.CanWrite)
+                issues.Add(ValidationIssue.Error("archive.format", "The selected archive format is not available."));
+        }
         if (settings.CompressionLevel is < 0 or > 19)
             issues.Add(ValidationIssue.Error("archive.level", "Compression level must be between 0 and 19.", "CompressionLevel"));
         if (settings.Action == ArchiveAction.Repackage &&
@@ -766,8 +937,23 @@ public sealed class JobValidator
         if (settings.Tool == AudioToolOperation.ExtractFromVideo &&
             request.Inputs.Any(i => i.Info is { Category: not (MediaCategory.Video or MediaCategory.Audio) }))
             issues.Add(ValidationIssue.Error("audio.extract.input", "Audio extraction requires a video or audio input."));
-        if (settings.Tool == AudioToolOperation.Merge && settings.MergeInputPaths.Count < 1)
-            issues.Add(ValidationIssue.Error("audio.merge.input", "Add at least two audio files to merge."));
+        if (settings.Tool == AudioToolOperation.Merge)
+        {
+            // APP-JOB-17: the job's main input is the first merge source
+            // (the engine merges InputPath + MergeInputPaths), so it counts
+            // toward the minimum of two.
+            var additionalCount = settings.MergeInputPaths.Count(p =>
+                !string.IsNullOrWhiteSpace(p) &&
+                !request.Inputs.Any(i => string.Equals(i.Path, p, StringComparison.OrdinalIgnoreCase)));
+            if (request.Inputs.Count + additionalCount < 2)
+                issues.Add(ValidationIssue.Error("audio.merge.input", "Add at least two audio files to merge."));
+            foreach (var mergePath in settings.MergeInputPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(mergePath) && !File.Exists(mergePath))
+                    issues.Add(ValidationIssue.Error("audio.merge.missing",
+                        $"{Path.GetFileName(mergePath)} no longer exists.", "MergeInputPaths"));
+            }
+        }
         if (settings.Tool == AudioToolOperation.NormalizeLoudness && settings.TargetLufs is < -40 or > -5)
             issues.Add(ValidationIssue.Error("audio.loudness.target", "Choose a target loudness between -40 and -5 LUFS.", "TargetLufs"));
     }
@@ -800,8 +986,17 @@ public sealed class JobValidator
                 issues.Add(ValidationIssue.Error("video.audio.format", "The selected audio extraction format is unavailable."));
             return;
         }
-        if (settings.Tool == VideoToolOperation.Subtitles && settings.SubtitleMode == SubtitleToolMode.Extract)
+        if (settings.Tool == VideoToolOperation.Subtitles &&
+            settings.SubtitleMode is SubtitleToolMode.Extract or SubtitleToolMode.Convert)
+        {
+            // APP-JOB-17: reject non-whitelisted subtitle formats here; the
+            // resolver would otherwise mint arbitrary format ids/extensions
+            // from hand-edited JSON.
+            if (!IsKnownSubtitleFormatId(settings.SubtitleFormatId))
+                issues.Add(ValidationIssue.Error("video.subtitle.format",
+                    "Choose a subtitle format (SRT, WebVTT, or ASS).", "SubtitleFormatId"));
             return;
+        }
         var container = _registry.FindFormat(settings.ContainerFormatId, MediaCategory.Video);
         if (container is null || !container.CanWrite)
             issues.Add(ValidationIssue.Error("video.tool.format", "The selected video container is unavailable."));
@@ -819,6 +1014,101 @@ public sealed class JobValidator
         if (settings.PagePaths.Count != request.Inputs.Count)
             issues.Add(ValidationIssue.Error("ocr.pages.count",
                 "The page list changed while the job was being prepared. Add the images again."));
+    }
+
+    private async Task ValidateImageGenerationAsync(ImageGenerationSettings gen, JobRequest request,
+        List<ValidationIssue> issues, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(gen.Prompt))
+            issues.Add(ValidationIssue.Error("image.generation.prompt",
+                "Enter a prompt describing the image to generate.", "Prompt"));
+
+        await _sdModels.InitializeAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(gen.ModelId))
+        {
+            issues.Add(ValidationIssue.Error("image.generation.model.required",
+                "Choose an installed image generation model.", "ModelId"));
+        }
+        else
+        {
+            var model = _sdModels.GetInstalled(gen.ModelId);
+            if (model is null)
+            {
+                issues.Add(ValidationIssue.Error("image.generation.model.missing",
+                    "The selected image generation model is not installed. Open AI Images to download a model.",
+                    "ModelId"));
+            }
+            else if (!model.IsValid)
+            {
+                issues.Add(ValidationIssue.Error("image.generation.model.invalid",
+                    "The selected image generation model failed validation.",
+                    "ModelId", model.ValidationError));
+            }
+        }
+
+        if (gen.Width is < 256 or > 4096 || gen.Width % 8 != 0)
+            issues.Add(ValidationIssue.Error("image.generation.width",
+                "Width must be between 256 and 4096 pixels and a multiple of 8.", "Width"));
+        if (gen.Height is < 256 or > 4096 || gen.Height % 8 != 0)
+            issues.Add(ValidationIssue.Error("image.generation.height",
+                "Height must be between 256 and 4096 pixels and a multiple of 8.", "Height"));
+        if (gen.Steps is < 1 or > 150)
+            issues.Add(ValidationIssue.Error("image.generation.steps",
+                "Steps must be between 1 and 150.", "Steps"));
+        if (!(gen.Guidance >= 0 && gen.Guidance <= 30))
+            issues.Add(ValidationIssue.Error("image.generation.guidance",
+                "Guidance must be between 0 and 30.", "Guidance"));
+        if (gen.BatchCount is < 1 or > 16)
+            issues.Add(ValidationIssue.Error("image.generation.batch",
+                "Batch count must be between 1 and 16.", "BatchCount"));
+        // APP-JOB-17: -1 means random; anything else must fit the server's
+        // seed range (placeholder offsets add to it at runtime).
+        if (gen.Seed < -1 || gen.Seed > int.MaxValue)
+            issues.Add(ValidationIssue.Error("image.generation.seed",
+                "Seed must be -1 (random) or between 0 and 2147483647.", "Seed"));
+        if (gen.Mode != GenerationMode.Create && !(gen.Strength >= 0 && gen.Strength <= 1))
+            issues.Add(ValidationIssue.Error("image.generation.strength",
+                "Strength must be between 0 and 1.", "Strength"));
+
+        if (gen.Mode == GenerationMode.Inpaint)
+        {
+            if (string.IsNullOrWhiteSpace(gen.MaskPath))
+                issues.Add(ValidationIssue.Error("image.generation.mask.required",
+                    "Paint or choose a mask image for inpainting.", "MaskPath"));
+            else if (!File.Exists(gen.MaskPath))
+                issues.Add(ValidationIssue.Error("image.generation.mask.missing",
+                    $"{Path.GetFileName(gen.MaskPath)} no longer exists.", "MaskPath"));
+        }
+
+        if (gen.Mode == GenerationMode.Reference)
+        {
+            if (gen.ReferenceImagePaths is null or { Count: 0 })
+            {
+                issues.Add(ValidationIssue.Error("image.generation.reference.required",
+                    "Add at least one reference image.", "ReferenceImagePaths"));
+            }
+            else
+            {
+                foreach (var referencePath in gen.ReferenceImagePaths)
+                {
+                    if (string.IsNullOrWhiteSpace(referencePath) || !File.Exists(referencePath))
+                        issues.Add(ValidationIssue.Error("image.generation.reference.missing",
+                            $"{Path.GetFileName(referencePath ?? "")} no longer exists.", "ReferenceImagePaths"));
+                }
+            }
+        }
+
+        if (gen.Mode == GenerationMode.Extend)
+        {
+            if (gen.ExtendLeft <= 0 && gen.ExtendRight <= 0 && gen.ExtendTop <= 0 && gen.ExtendBottom <= 0)
+                issues.Add(ValidationIssue.Error("image.generation.extend.required",
+                    "Choose how far to extend the image on at least one side.", "ExtendLeft"));
+            if (gen.ExtendLeft < 0 || gen.ExtendRight < 0 || gen.ExtendTop < 0 || gen.ExtendBottom < 0)
+                issues.Add(ValidationIssue.Error("image.generation.extend.invalid",
+                    "Extend amounts cannot be negative."));
+        }
+
+        FindOutputFormat(gen.OutputFormatId, MediaCategory.Image, issues);
     }
 
     private async Task ValidateVideoUpscaleAsync(VideoUpscaleSettings settings, JobRequest request,
@@ -870,6 +1160,10 @@ public sealed class JobValidator
                 issues.Add(ValidationIssue.Error("video.upscale.interpolation.task",
                     "The selected interpolation model is not a frame-interpolation model.",
                     "InterpolationModelId"));
+            else if (model.Descriptor.InterpolationMidpointOnly && settings.FrameRateMultiplier != 2)
+                issues.Add(ValidationIssue.Error("video.upscale.interpolation.midpoint-only",
+                    $"{model.Descriptor.Name} only interpolates midpoint frames and supports 2x conversion only; choose 2x or a timestep-capable interpolation model.",
+                    "FrameRateMultiplier"));
             if (settings.FrameRateMultiplier is < 2 or > 4)
                 issues.Add(ValidationIssue.Error("video.upscale.interpolation.multiplier",
                     "Frame interpolation must be 2×, 3× or 4×.", "FrameRateMultiplier"));
@@ -910,48 +1204,64 @@ public sealed class JobValidator
     {
         var engine = _engines.FirstOrDefault(e => string.Equals(e.Id, engineId, StringComparison.OrdinalIgnoreCase));
         if (engine is null || request.Inputs.Count == 0) return;
-        var formatId = ResolveOutputFormatId(request);
-        if (string.IsNullOrWhiteSpace(formatId)) return;
-        try
+
+        // Validate every input, not just the first: format/codec problems
+        // in later inputs must surface here instead of failing the job
+        // mid-batch. Engines cache their capability probes (e.g. FFmpeg's
+        // capability service), so the per-input call is a cheap in-memory
+        // check for all engines except OCR, which re-opens each page image
+        // per call; correctness wins over that cost. No input-count cap:
+        // every input is always validated.
+        foreach (var input in request.Inputs)
         {
-            var input = request.Inputs[0];
-            var validation = await engine.ValidateAsync(new ProcessingRequest
+            cancellationToken.ThrowIfCancellationRequested();
+            var formatId = ResolveOutputFormatId(request, input);
+            if (string.IsNullOrWhiteSpace(formatId)) continue;
+            try
             {
-                JobId = Guid.Empty,
-                ItemId = Guid.Empty,
-                Operation = request.Operation,
-                Settings = request.Settings,
-                InputPath = input.Path,
-                TempOutputPath = Path.Combine(Path.GetTempPath(), "pixelforge-validation-" + Guid.NewGuid().ToString("N")),
-                OutputFormatId = formatId,
-                TempDirectory = Path.GetTempPath(),
-                InputInfo = input.Info,
-                RelativeDirectory = input.RelativeDirectory
-            }, cancellationToken);
-            foreach (var issue in validation.Issues)
-            {
-                if (issues.Any(existing => existing.Code == issue.Code && existing.Message == issue.Message)) continue;
-                issues.Add(issue);
+                var validation = await engine.ValidateAsync(new ProcessingRequest
+                {
+                    JobId = Guid.Empty,
+                    ItemId = Guid.Empty,
+                    Operation = request.Operation,
+                    Settings = request.Settings,
+                    InputPath = input.Path,
+                    TempOutputPath = Path.Combine(Path.GetTempPath(), "pixelforge-validation-" + Guid.NewGuid().ToString("N")),
+                    OutputFormatId = formatId,
+                    TempDirectory = Path.GetTempPath(),
+                    InputInfo = input.Info,
+                    RelativeDirectory = input.RelativeDirectory
+                }, cancellationToken);
+                foreach (var issue in validation.Issues)
+                {
+                    if (issues.Any(existing => existing.Code == issue.Code && existing.Message == issue.Message)) continue;
+                    issues.Add(issue);
+                }
             }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Engine-level validation failed for {Operation}", request.Operation);
-            issues.Add(ValidationIssue.Warning("engine.validation",
-                "The processing engine could not complete its optional validation. The job will be checked again before processing."));
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Engine-level validation failed for {Operation} input {Input}",
+                    request.Operation, input.Path);
+                if (issues.All(existing => existing.Code != "engine.validation"))
+                {
+                    issues.Add(ValidationIssue.Warning("engine.validation",
+                        "The processing engine could not complete its optional validation. The job will be checked again before processing."));
+                }
+            }
         }
     }
 
-    private string? ResolveOutputFormatId(JobRequest request)
+    private string? ResolveOutputFormatId(JobRequest request, JobInput jobInput)
     {
-        var input = request.Inputs.FirstOrDefault()?.Info;
+        var input = jobInput.Info;
         return request.Settings switch
         {
             ImageConversionSettings image => image.OutputFormatId,
+            ImageGenerationSettings generation => generation.OutputFormatId,
             AudioConversionSettings audio => audio.OutputFormatId,
             VideoConversionSettings video => video.ContainerFormatId,
             VideoUpscaleSettings videoUpscale => videoUpscale.ContainerFormatId,
@@ -969,8 +1279,8 @@ public sealed class JobValidator
             {
                 VideoToolOperation.Thumbnail => videoTool.ThumbnailFormatId,
                 VideoToolOperation.ExtractAudio => videoTool.ExtractAudioFormatId,
-                VideoToolOperation.Subtitles when videoTool.SubtitleMode == SubtitleToolMode.Extract =>
-                    videoTool.SubtitleFormatId,
+                VideoToolOperation.Subtitles when videoTool.SubtitleMode is SubtitleToolMode.Extract or SubtitleToolMode.Convert =>
+                    NormalizeSubtitleFormatId(videoTool.SubtitleFormatId),
                 VideoToolOperation.Gif => "gif",
                 _ => videoTool.ContainerFormatId
             },
@@ -989,6 +1299,7 @@ public sealed class JobValidator
         OperationKind.ImageProcess => EngineIds.ImageTools,
         OperationKind.VideoUpscale => EngineIds.VideoUpscaling,
         OperationKind.OcrDocument => EngineIds.Ocr,
+        OperationKind.GenerateImage => EngineIds.ImageGeneration,
         _ => ""
     };
 
@@ -1003,6 +1314,7 @@ public sealed class JobValidator
         EngineIds.ImageTools => "The image tools engine",
         EngineIds.VideoUpscaling => "The video upscaling engine",
         EngineIds.Ocr => "The OCR engine",
+        EngineIds.ImageGeneration => "The image generation engine",
         _ => "The processing engine"
     };
 }

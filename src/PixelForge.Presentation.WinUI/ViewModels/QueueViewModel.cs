@@ -124,7 +124,9 @@ public sealed partial class QueueViewModel : ObservableObject, IDisposable
             QueueFilter.Failed => _allJobs.Where(j => j.IsFailed || j.IsInterrupted),
             _ => _allJobs
         };
-        VisibleJobs = new ObservableCollection<JobItemViewModel>(items);
+        // Sync in place instead of replacing the collection, so expanded
+        // state, scroll position and selection survive each refresh.
+        SyncInPlace(VisibleJobs, items.ToList());
         HasJobs = VisibleJobs.Count > 0;
         EmptyMessage = filter switch
         {
@@ -133,6 +135,27 @@ public sealed partial class QueueViewModel : ObservableObject, IDisposable
             QueueFilter.Failed => "No failed jobs. Nice.",
             _ => "The queue is empty. Add a conversion or upscaling job to begin."
         };
+    }
+
+    // Diffs target against desired by instance identity (the wrappers do
+    // not override Equals), preserving surviving instances and their order.
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
+        where T : class
+    {
+        for (var i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desired.Contains(target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (var i = 0; i < desired.Count; i++)
+        {
+            var index = target.IndexOf(desired[i]);
+            if (index < 0)
+                target.Insert(i, desired[i]);
+            else if (index != i)
+                target.Move(index, i);
+        }
     }
 
     [RelayCommand]
@@ -310,6 +333,12 @@ public sealed partial class QueueViewModel : ObservableObject, IDisposable
             _ = _dialogs.ShowErrorAsync("Output not available", "The output file no longer exists.");
             return;
         }
+        if (!Services.SafeFileOpen.IsSafeToOpenFile(path))
+        {
+            // X-01: never shell-execute executable/script files named by job data.
+            _ = _dialogs.ShowErrorAsync("Could not open the output", "The file could not be opened by its associated application.");
+            return;
+        }
         try
         {
             Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
@@ -336,13 +365,24 @@ public sealed partial class QueueViewModel : ObservableObject, IDisposable
             return;
         }
 
+        // OP-12: re-evaluate filter membership for EVERY transition, not
+        // just Active-exit/Failed-entry. The old fast path relied on a
+        // paired QueueChanged (full Refresh) for Finished-entry and
+        // Failed-exit; a JobChanged-only transition left the view stale.
+        var filter = SelectedFilter?.Value ?? QueueFilter.All;
+        var wasVisible = VisibleJobs.Contains(wrapper);
         wrapper.Update(e.Job);
         ActiveCount = _allJobs.Count(j => j.IsActive);
         CompletedCount = _allJobs.Count(j => j.IsCompleted);
         FailedCount = _allJobs.Count(j => j.IsFailed);
-        if (SelectedFilter?.Value == QueueFilter.Active && !wrapper.IsActive)
-            ApplyFilter();
-        else if (SelectedFilter?.Value == QueueFilter.Failed && wrapper.IsFailed)
+        var isVisible = filter switch
+        {
+            QueueFilter.Active => wrapper.IsActive,
+            QueueFilter.Finished => wrapper.IsTerminal,
+            QueueFilter.Failed => wrapper.IsFailed || wrapper.IsInterrupted,
+            _ => true
+        };
+        if (wasVisible != isVisible)
             ApplyFilter();
     }
 
@@ -403,6 +443,7 @@ public sealed partial class JobItemViewModel : ObservableObject
     [ObservableProperty] private bool _isExpanded;
     [ObservableProperty] private string _iconGlyph = "\uE8AB";
     [ObservableProperty] private string _outputDirectory = "";
+    [ObservableProperty] private OperationKind _operation;
     [ObservableProperty] private bool _hasError;
     [ObservableProperty] private string _reportText = "";
 
@@ -430,6 +471,7 @@ public sealed partial class JobItemViewModel : ObservableObject
         CanRetry = job.CanRetry;
         CanRemove = job.CanRemove;
         OutputDirectory = job.OutputDirectory;
+        Operation = job.Operation;
         IconGlyph = job.Operation switch
         {
             OperationKind.ImageConvert => "\uE91B",
@@ -441,20 +483,36 @@ public sealed partial class JobItemViewModel : ObservableObject
             _ => "\uE8AB"
         };
 
-        foreach (var item in job.Items)
+        // Diff by Id: drop wrappers whose ids vanished (retry/replace can
+        // change them), keep and update surviving wrappers in place, and
+        // align collection order with job.Items.
+        var incomingIds = new HashSet<Guid>(job.Items.Select(item => item.Id));
+        for (var i = Children.Count - 1; i >= 0; i--)
         {
-            var child = _children.FirstOrDefault(c => c.Id == item.Id);
+            if (!incomingIds.Contains(Children[i].Id))
+                Children.RemoveAt(i);
+        }
+
+        for (var i = 0; i < job.Items.Count; i++)
+        {
+            var item = job.Items[i];
+            var child = Children.FirstOrDefault(c => c.Id == item.Id);
             if (child is null)
             {
                 child = new JobChildItemViewModel(item, this, _owner);
-                _children.Add(child);
-                Children.Add(child);
+                Children.Insert(i, child);
             }
             else
             {
                 child.Update(item);
+                var index = Children.IndexOf(child);
+                if (index != i)
+                    Children.Move(index, i);
             }
         }
+
+        _children.Clear();
+        _children.AddRange(Children);
 
         ReportText = BuildJobReport(job);
         OnPropertyChanged(nameof(IsTerminal));
@@ -579,12 +637,18 @@ public sealed partial class JobChildItemViewModel : ObservableObject
         OutputPath = item.OutputPath ?? "";
         OutputPathNullable = item.OutputPath;
         CanOpenOutput = item.State == JobItemState.Completed && item.OutputPath is not null;
+        // OP-15: decide comparability from the parent job's operation kind,
+        // not its icon glyph string (which a glyph remap would silently break).
+        // The eligible set matches History/Home: AI/traditional upscale and
+        // image processing results all have a meaningful before/after.
         CanCompare = item.State == JobItemState.Completed && item.OutputPath is not null &&
-                     _parent.IconGlyph == "\uE71E";
+                     _parent.Operation is OperationKind.UpscaleAi or OperationKind.UpscaleTraditional or OperationKind.ImageProcess;
         Detail = item.State switch
         {
             JobItemState.Completed => item.VerificationSummary ?? "Verified",
-            JobItemState.Failed => item.Error ?? "Failed",
+            // The red Error line already shows item.Error; repeating it in the
+            // gray Detail line rendered the same message twice.
+            JobItemState.Failed => string.IsNullOrWhiteSpace(item.Error) ? "Failed" : "",
             JobItemState.Skipped => item.SkipReason ?? "Skipped",
             JobItemState.Cancelled => item.Message ?? "Cancelled",
             _ => item.Message ?? item.StateText

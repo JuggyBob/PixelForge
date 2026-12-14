@@ -47,6 +47,7 @@ public sealed class LlamaCppRuntimeUpgradeService
         CancellationToken cancellationToken = default)
     {
         await _runtime.InitializeAsync(cancellationToken);
+        SweepStaleStagingArtifacts();
         if (_runtime.GetInstalled(RuntimeId) is { IsValid: true } installed)
         {
             DeleteLegacyRuntimes();
@@ -82,7 +83,9 @@ public sealed class LlamaCppRuntimeUpgradeService
             };
         }
 
-        DeleteDirectory(legacy);
+        // Remove every superseded directory, not only the one that triggered
+        // the upgrade, so multiple stale versions do not accumulate.
+        DeleteLegacyRuntimes();
         return new LlamaCppRuntimeUpgradeResult
         {
             Outcome = LlamaCppRuntimeUpgradeOutcome.Updated,
@@ -97,10 +100,27 @@ public sealed class LlamaCppRuntimeUpgradeService
 
         try
         {
-            return Directory.EnumerateDirectories(root)
+            // Snapshot first (B5): deleting while enumerating a live
+            // directory can skip entries or abort the sweep.
+            var snapshot = Directory.GetDirectories(root);
+            var legacy = snapshot
                 .Where(IsManagedLegacyRuntime)
                 .OrderByDescending(Directory.GetLastWriteTimeUtc)
                 .FirstOrDefault();
+            if (legacy is not null) return legacy;
+
+            // Pre-manifest install in the current directory name: the
+            // runtime manager never trusts it, so route it through the
+            // same re-download/repair upgrade path instead of silently
+            // keeping an unusable runtime. (Post-fix installs always
+            // carry runtime-hashes.json, so this fires only once.)
+            var current = Path.Combine(root, LlamaCppRuntimeCatalog.Vulkan.InstallDirectoryName);
+            if (Directory.Exists(current) &&
+                File.Exists(Path.Combine(current, LlamaCppRuntimeCatalog.Vulkan.ExecutableRelativePath)) &&
+                !RuntimeIntegrityManifest.Exists(current))
+                return current;
+
+            return null;
         }
         catch (Exception ex)
         {
@@ -109,13 +129,64 @@ public sealed class LlamaCppRuntimeUpgradeService
         }
     }
 
+    // SDR-20: the upgrade sweep also clears stale staging/download
+    // artifacts (the runtime manager's own startup reconciliation runs
+    // first; this keeps the upgrade path self-contained). .backup
+    // directories are left alone here - only the manager restores a
+    // manifest-valid backup, so a sole surviving copy is never swept.
+    private void SweepStaleStagingArtifacts()
+    {
+        var root = _runtime.RuntimeDirectory;
+        if (!Directory.Exists(root)) return;
+        try
+        {
+            foreach (var directory in Directory.GetDirectories(root))
+            {
+                if (!Path.GetFileName(directory).EndsWith(".extract", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                DeleteDirectoryTree(directory);
+            }
+
+            foreach (var file in Directory.GetFiles(root))
+            {
+                var name = Path.GetFileName(file);
+                if (name.EndsWith(".download.zip", StringComparison.OrdinalIgnoreCase) ||
+                    name.EndsWith(".download.zip.resume.json", StringComparison.OrdinalIgnoreCase))
+                    DeleteFileQuietly(file);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not sweep stale llama.cpp runtime staging artifacts");
+        }
+    }
+
+    private void DeleteDirectoryTree(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not remove stale llama.cpp runtime staging directory {Directory}", directory);
+        }
+    }
+
+    private static void DeleteFileQuietly(string file)
+    {
+        try { if (File.Exists(file)) File.Delete(file); } catch { }
+    }
+
     private void DeleteLegacyRuntimes()
     {
         var root = _runtime.RuntimeDirectory;
         if (!Directory.Exists(root)) return;
         try
         {
-            foreach (var directory in Directory.EnumerateDirectories(root))
+            // Snapshot before deleting (B5); DeleteDirectory handles and
+            // logs failures per directory so one failure cannot abort the sweep.
+            foreach (var directory in Directory.GetDirectories(root))
             {
                 if (!IsManagedLegacyRuntime(directory)) continue;
                 DeleteDirectory(directory);
@@ -123,16 +194,16 @@ public sealed class LlamaCppRuntimeUpgradeService
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Could not remove a superseded llama.cpp runtime");
+            _logger.LogWarning(ex, "Could not remove a superseded llama.cpp runtime");
         }
     }
 
     /// <summary>
-    /// A legacy runtime must live directly under the managed runtime root, use
-    /// the PixelForge runtime naming scheme, contain the complete executable
-    /// payload and must not be a reparse point. This prevents the automatic
-    /// upgrade sweep from deleting unrelated user folders that merely contain a
-    /// file named llama-server.exe.
+    /// A legacy runtime must live directly under the managed runtime root,
+    /// contain the complete executable payload (checked by content below)
+    /// and must not be a reparse point. Requiring the full payload - not
+    /// merely a file named llama-server.exe - prevents the automatic
+    /// upgrade sweep from deleting unrelated user folders.
     /// </summary>
     private bool IsManagedLegacyRuntime(string directory)
     {
@@ -149,9 +220,14 @@ public sealed class LlamaCppRuntimeUpgradeService
             if (string.Equals(name, LlamaCppRuntimeCatalog.Vulkan.InstallDirectoryName,
                     StringComparison.OrdinalIgnoreCase))
                 return false;
-            if (!name.StartsWith("llama-cpp-", StringComparison.OrdinalIgnoreCase) ||
-                !name.Contains("vulkan", StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith(".extract", StringComparison.OrdinalIgnoreCase))
+            // B15: identify legacy runtimes by payload content (below), not
+            // by a "llama-cpp-" + "vulkan" naming scheme - older builds used
+            // other directory names. Staging/transaction leftovers are
+            // managed separately and are never swept here.
+            if (name.StartsWith(".", StringComparison.Ordinal) ||
+                name.EndsWith(".extract", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".download", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".backup", StringComparison.OrdinalIgnoreCase))
                 return false;
 
             if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
@@ -177,7 +253,7 @@ public sealed class LlamaCppRuntimeUpgradeService
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Could not remove superseded llama.cpp runtime {Directory}", directory);
+            _logger.LogWarning(ex, "Could not remove superseded llama.cpp runtime {Directory}", directory);
         }
     }
 }

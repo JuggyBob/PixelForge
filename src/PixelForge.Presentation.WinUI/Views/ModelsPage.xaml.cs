@@ -22,6 +22,15 @@ public sealed partial class ModelsPage : Page, ILocalizationAwarePage
     {
         base.OnNavigatedTo(e);
         ViewModel.SetPanelMode(ModelPanelFilter.All, isPanelMode: false);
-        await ViewModel.InitializeAsync();
+        try
+        {
+            await ViewModel.InitializeAsync();
+        }
+        catch (Exception ex)
+        {
+            // OP-08: initialization failure must not escape async void and
+            // take the app down with it.
+            System.Diagnostics.Debug.WriteLine($"Models page initialization failed: {ex.Message}");
+        }
     }
 }

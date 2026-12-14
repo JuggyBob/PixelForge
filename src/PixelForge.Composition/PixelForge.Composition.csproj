@@ -15,6 +15,7 @@
     <ProjectReference Include="..\PixelForge.Engines.ImageTools\PixelForge.Engines.ImageTools.csproj" />
     <ProjectReference Include="..\PixelForge.Engines.FFmpegTools\PixelForge.Engines.FFmpegTools.csproj" />
     <ProjectReference Include="..\PixelForge.Engines.OCR\PixelForge.Engines.OCR.csproj" />
+    <ProjectReference Include="..\PixelForge.Engines.StableDiffusion\PixelForge.Engines.StableDiffusion.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />

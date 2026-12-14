@@ -13,9 +13,11 @@ All images in this directory were captured from the real PixelForge application 
 | `archive-converter.png` | Converter — Archives |
 | `media-tools.png` | Media Tools |
 | `ai-upscaling.png` | Image Upscaler |
+| `ai-images.png` | AI Images - generation settings with a completed result |
 | `ocr-documents.png` | OCR Documents |
 | `pipelines.png` | Pipelines list with a template-generated workflow |
-| `pipeline-editor.png` | Pipeline editor — node graph with expanded node settings |
+| `pipeline-editor.png` | Pipeline editor - node graph with expanded node settings |
+| `pipeline-generate.png` | Pipeline editor - source-first Generate to AI upscale to Output template |
 | `video-upscaler.png` | Video Upscaler |
 | `processing-queue.png` | Processing Queue with a completed AI upscale |
 | `history.png` | History with a completed operation |

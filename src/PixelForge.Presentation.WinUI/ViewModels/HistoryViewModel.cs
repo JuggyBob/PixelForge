@@ -47,6 +47,9 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     private readonly IAppLogger _logger;
     private readonly DispatcherQueue _dispatcher;
     private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _loadCts;
+    private int _loadGeneration;
+    private int _repeatInProgress;
     private bool _disposed;
 
     public HistoryViewModel(IHistoryRepository history, IJobService jobs, IMediaInspector inspector,
@@ -117,6 +120,15 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
 
     public async Task LoadAsync()
     {
+        // Generation guard: a slower older load finishing last must not
+        // overwrite a newer load's results. The token also lets the
+        // repository abort the superseded query itself. The previous
+        // source is cancelled but not disposed, because the superseded
+        // query may still hold its token.
+        var generation = ++_loadGeneration;
+        _loadCts?.Cancel();
+        _loadCts = new CancellationTokenSource();
+        var cancellationToken = _loadCts.Token;
         IsLoading = true;
         try
         {
@@ -126,20 +138,74 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
                 Search = string.IsNullOrWhiteSpace(SearchText) ? null : SearchText,
                 Operation = SelectedFilter?.Operation,
                 Status = SelectedStatus?.Status
-            });
-            Items = new ObservableCollection<HistoryItemViewModel>(entries.Select(e =>
-                new HistoryItemViewModel(e, this)));
+            }, cancellationToken);
+            if (_disposed || cancellationToken.IsCancellationRequested || generation != _loadGeneration)
+                return;
+            // Sync in place instead of replacing Items, so scroll position
+            // and selection survive refreshes; surviving wrappers by Id are
+            // updated rather than recreated.
+            SyncItems(entries);
             HasItems = Items.Count > 0;
             ResultSummary = itemsSummary(Items.Count);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded by a newer load.
+        }
         catch (Exception ex)
         {
+            if (_disposed || generation != _loadGeneration) return;
             _logger.LogError(ex, "History could not be loaded");
             await _dialogs.ShowErrorAsync("History could not be loaded", ex.Message, ex.ToString());
         }
         finally
         {
-            IsLoading = false;
+            if (generation == _loadGeneration)
+                IsLoading = false;
+        }
+    }
+
+    private void SyncItems(IReadOnlyList<HistoryEntry> entries)
+    {
+        var existingById = new Dictionary<long, HistoryItemViewModel>();
+        foreach (var item in Items)
+            existingById.TryAdd(item.Entry.Id, item);
+
+        var desired = new List<HistoryItemViewModel>(entries.Count);
+        foreach (var entry in entries)
+        {
+            if (existingById.Remove(entry.Id, out var wrapper))
+            {
+                wrapper.Update(entry);
+                desired.Add(wrapper);
+            }
+            else
+            {
+                desired.Add(new HistoryItemViewModel(entry, this));
+            }
+        }
+
+        SyncInPlace(Items, desired);
+    }
+
+    // Diffs target against desired by instance identity (the wrappers do
+    // not override Equals), preserving surviving instances and their order.
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
+        where T : class
+    {
+        for (var i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desired.Contains(target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (var i = 0; i < desired.Count; i++)
+        {
+            var index = target.IndexOf(desired[i]);
+            if (index < 0)
+                target.Insert(i, desired[i]);
+            else if (index != i)
+                target.Move(index, i);
         }
     }
 
@@ -151,6 +217,11 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
 
     partial void OnSearchTextChanged(string value)
     {
+        // Invalidate any in-flight load right away; its results and error
+        // dialog are dropped by the generation check in LoadAsync. The
+        // debounced load below supersedes it and cancels its query token.
+        _loadGeneration++;
+        _loadCts?.Cancel();
         _searchCts?.Cancel();
         _searchCts?.Dispose();
         _searchCts = new CancellationTokenSource();
@@ -214,6 +285,34 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
             }
 
             var json = await File.ReadAllTextAsync(path);
+
+            // DOM-06: required-field presence must be checked on the raw
+            // JSON before deserialization (absent fields would otherwise
+            // silently default to ImageConvert/Pending).
+            using (var jsonDoc = JsonDocument.Parse(json))
+            {
+                var invalidEntries = 0;
+                if (jsonDoc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var property in jsonDoc.RootElement.EnumerateObject())
+                    {
+                        if (!string.Equals(property.Name, "Entries", StringComparison.OrdinalIgnoreCase) ||
+                            property.Value.ValueKind != JsonValueKind.Array)
+                            continue;
+                        foreach (var entryElement in property.Value.EnumerateArray())
+                        {
+                            if (HistoryImportValidator.GetMissingRequiredFields(entryElement).Count > 0)
+                                invalidEntries++;
+                        }
+                    }
+                }
+                if (invalidEntries > 0)
+                {
+                    await _dialogs.ShowErrorAsync("Invalid history file",
+                        $"{invalidEntries} {(invalidEntries == 1 ? "entry" : "entries")} in this export are missing required Operation/Status fields; nothing was imported.");
+                    return;
+                }
+            }
             var document = JsonSerializer.Deserialize<HistoryExportDocument>(json, ExportJsonOptions);
             if (document is null || document.Entries is null)
             {
@@ -258,6 +357,22 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     }
 
     public async Task RepeatAsync(HistoryEntry entry)
+    {
+        // OP-14: Repeat is fire-and-forget from a plain command, so a
+        // double-click could validate and enqueue the same operation
+        // twice. One repeat at a time per VM (Interlocked gate).
+        if (System.Threading.Interlocked.CompareExchange(ref _repeatInProgress, 1, 0) != 0) return;
+        try
+        {
+            await RepeatCoreAsync(entry);
+        }
+        finally
+        {
+            System.Threading.Volatile.Write(ref _repeatInProgress, 0);
+        }
+    }
+
+    private async Task RepeatCoreAsync(HistoryEntry entry)
     {
         if (string.IsNullOrWhiteSpace(entry.InputPath) || !File.Exists(entry.InputPath))
         {
@@ -314,6 +429,8 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _loadGeneration++;
+        _loadCts?.Cancel();
         _searchCts?.Cancel();
         _searchCts?.Dispose();
     }
@@ -328,9 +445,16 @@ public sealed partial class HistoryItemViewModel : ObservableObject
         _owner = owner;
     }
 
-    public HistoryEntry Entry { get; }
+    public HistoryEntry Entry { get; private set; }
     public string Title => Entry.OutputFileName ?? Entry.InputFileName ?? "Processed file";
     public void RefreshLocalization() => OnPropertyChanged(string.Empty);
+    public void Update(HistoryEntry entry)
+    {
+        Entry = entry;
+        // Every exposed property is computed from Entry; raising the
+        // empty-name notification refreshes them all, as above.
+        OnPropertyChanged(string.Empty);
+    }
     public string InputName => Entry.InputFileName ?? "";
     public string OperationText => Entry.Operation switch
     {
@@ -390,6 +514,12 @@ public sealed partial class HistoryItemViewModel : ObservableObject
             (!File.Exists(Entry.OutputPath) && !Directory.Exists(Entry.OutputPath)))
         {
             _ = ShowMissingAsync();
+            return;
+        }
+        if (!Directory.Exists(Entry.OutputPath) && !Services.SafeFileOpen.IsSafeToOpenFile(Entry.OutputPath))
+        {
+            // X-01: never shell-execute executable/script files named by history data.
+            _ = ShowOpenErrorAsync("The file could not be opened by its associated application.");
             return;
         }
         try

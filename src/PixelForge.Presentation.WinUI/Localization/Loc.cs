@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -129,14 +130,28 @@ public static class Loc
 
         List<Entry> snapshot;
         lock (Gate) snapshot = Entries.ToList();
-        foreach (var entry in snapshot)
+        try
         {
-            if (entry.Target.TryGetTarget(out var target))
-                Apply(target, entry.Kind, entry.Source);
+            // PRE-27: one torn-down target must not abort the refresh for
+            // every remaining entry.
+            foreach (var entry in snapshot)
+            {
+                try
+                {
+                    if (entry.Target.TryGetTarget(out var target))
+                        Apply(target, entry.Kind, entry.Source);
+                }
+                catch
+                {
+                    // Continue refreshing the remaining entries.
+                }
+            }
         }
-
-        lock (Gate)
-            Entries.RemoveAll(entry => !entry.Target.TryGetTarget(out _));
+        finally
+        {
+            lock (Gate)
+                Entries.RemoveAll(entry => !entry.Target.TryGetTarget(out _));
+        }
     }
 
     private static void Apply(DependencyObject target, TargetKind kind, string source)
@@ -181,9 +196,27 @@ public static class Loc
         }
     }
 
+    // PRE-27: reflection results are cached per (type, property) instead
+    // of being re-looked-up for every entry on every refresh. Null results
+    // (property absent on that type) are cached too.
+    private static readonly Dictionary<(Type, string), PropertyInfo?> PropertyCache = [];
+    private static readonly object PropertyGate = new();
+
+    private static PropertyInfo? GetPropertyCached(Type type, string propertyName)
+    {
+        var key = (type, propertyName);
+        lock (PropertyGate)
+        {
+            if (PropertyCache.TryGetValue(key, out var cached)) return cached;
+            var property = type.GetProperty(propertyName);
+            PropertyCache[key] = property;
+            return property;
+        }
+    }
+
     private static void SetProperty(DependencyObject target, string propertyName, string value)
     {
-        var property = target.GetType().GetProperty(propertyName);
+        var property = GetPropertyCached(target.GetType(), propertyName);
         if (property is null || !property.CanWrite) return;
         var type = property.PropertyType;
         if (type != typeof(object) && type != typeof(string)) return;

@@ -22,6 +22,10 @@ public sealed class FFmpegCapabilityService
     private readonly FFmpegLocator _locator;
     private readonly IAppPaths _paths;
     private readonly ILogger<FFmpegCapabilityService> _logger;
+    // Unique temp suffix per service instance: the three engines each own a
+    // capability service but share one cache file, so a shared literal
+    // ".tmp" name raced on write/move at cold start (B2).
+    private readonly string _probeCacheTempSuffix = Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim _gate = new(1, 1);
     private FFmpegCapabilities? _cached;
 
@@ -99,14 +103,32 @@ public sealed class FFmpegCapabilityService
             MaxCapturedLines = 1200
         }, cancellationToken);
 
+        // FF-06: a failed/empty -formats/-encoders probe must not report
+        // FFmpeg available with zero formats/codecs (downstream errors then
+        // misattribute the cause).
+        if (!formatsResult.Succeeded || !encodersResult.Succeeded ||
+            formatsResult.StandardOutputLines.Count == 0 || encodersResult.StandardOutputLines.Count == 0)
+        {
+            var probeError = "FFmpeg format/encoder probing failed; reporting FFmpeg as unavailable instead of empty capabilities.";
+            return new FFmpegCapabilities(new EngineCapability
+            {
+                EngineId = EngineIds.FFmpeg,
+                DisplayName = "FFmpeg",
+                IsAvailable = false,
+                Error = probeError
+            }, new HashSet<string>(), new HashSet<string>(), new HashSet<string>(), probeError);
+        }
+
         var (demuxers, muxers) = ParseFormats(formatsResult.StandardOutputLines);
         var presentEncoders = ParseEncoders(encodersResult.StandardOutputLines);
         var probeCacheKey = $"{version}|{new FileInfo(_locator.FfmpegPath).Length}|{File.GetLastWriteTimeUtc(_locator.FfmpegPath).Ticks}";
         var cache = await LoadProbeCacheAsync(cancellationToken);
         var cacheMatches = cache is not null && cache.Key == probeCacheKey &&
                            DateTimeOffset.Now - cache.SavedAt < TimeSpan.FromDays(7);
+        // FF-07: cached falses are dropped on load so a transient probe
+        // failure (busy GPU, AV interference) cannot stick for 7 days.
         var softwareResults = cacheMatches
-            ? new Dictionary<string, bool>(cache!.Software, StringComparer.OrdinalIgnoreCase)
+            ? new Dictionary<string, bool>(cache!.Software.Where(pair => pair.Value), StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         var candidates = CodecCatalog.VideoCodecs.Concat(CodecCatalog.AudioCodecs)
@@ -131,7 +153,8 @@ public sealed class FFmpegCapabilityService
             {
                 var ok = await ProbeEncoderAsync(encoder, cancellationToken);
                 lock (probeResults) probeResults[encoder.Id] = ok;
-                if (!encoder.IsHardware)
+                // FF-07: only successes are cached; failures re-probe next start.
+                if (!encoder.IsHardware && ok)
                 {
                     lock (softwareResults) softwareResults[encoder.Id] = ok;
                 }
@@ -216,7 +239,15 @@ public sealed class FFmpegCapabilityService
             AudioCodecs = audioCodecs
         };
 
-        return new FFmpegCapabilities(capability, probeResults.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase),
+        // B1: only encoders whose initialization probe succeeded are
+        // advertised as available. Failed-but-present encoders remain
+        // distinguishable per-codec via EncoderCapability.IsAvailable /
+        // UnavailableReason ("present but failed an initialization probe").
+        var availableEncoders = probeResults
+            .Where(pair => pair.Value)
+            .Select(pair => pair.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return new FFmpegCapabilities(capability, availableEncoders,
             demuxers, muxers, null);
     }
 
@@ -357,17 +388,36 @@ public sealed class FFmpegCapabilityService
 
     private async Task SaveProbeCacheAsync(ProbeCache cache, CancellationToken cancellationToken)
     {
+        var path = Path.Combine(_paths.CacheDirectory, "ffmpeg-probe-cache.json");
+        // B2: unique temp per service instance/process (Guid suffix) written
+        // then moved, so concurrent cold-start writers no longer race on
+        // one shared ".tmp" file. Cache format/key are unchanged. The
+        // engines construct this service with NullLogger (they hold an
+        // ILogger<T> for their own category, with no ILoggerFactory to
+        // create a capability-service logger), so the injected _logger
+        // here may be a null logger; the unique temp removes the race
+        // regardless of logging.
+        var temp = path + ".tmp-" + _probeCacheTempSuffix;
         try
         {
             Directory.CreateDirectory(_paths.CacheDirectory);
-            var path = Path.Combine(_paths.CacheDirectory, "ffmpeg-probe-cache.json");
-            var temp = path + ".tmp";
             await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(cache), cancellationToken);
             File.Move(temp, path, overwrite: true);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Could not save FFmpeg probe cache");
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temp)) File.Delete(temp);
+            }
+            catch
+            {
+                // Best-effort cleanup of this instance's own temp file.
+            }
         }
     }
 

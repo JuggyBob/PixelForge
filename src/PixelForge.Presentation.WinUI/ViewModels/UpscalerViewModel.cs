@@ -40,6 +40,26 @@ public sealed class UpscaleModelItem : INotifyPropertyChanged
     };
     public string SizeText => Descriptor.DisplaySize;
     public string Tags => string.Join(" · ", Descriptor.Tags);
+    public string TagsText => Tags;
+    public string DisplaySize => Descriptor.DisplaySize;
+    public string LicenseName => Descriptor.LicenseName;
+    public bool IsRecommended => Descriptor.IsRecommended;
+    public int ScaleFactor => Descriptor.ScaleFactor;
+    public string MetadataDetail
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (IsRecommended) parts.Add(Loc.T("Recommended"));
+            parts.Add(ScaleText);
+            if (!string.IsNullOrWhiteSpace(Architecture)) parts.Add(Architecture);
+            if (!string.IsNullOrWhiteSpace(IntendedUse)) parts.Add(IntendedUse);
+            if (!string.IsNullOrWhiteSpace(TagsText)) parts.Add(TagsText);
+            parts.Add(DisplaySize);
+            if (!string.IsNullOrWhiteSpace(LicenseName)) parts.Add(LicenseName);
+            return string.Join(" · ", parts);
+        }
+    }
     public bool IsInstalled => Installed is { IsValid: true };
     public bool NeedsValidation => Installed is { IsValid: false };
     public string StatusText => IsInstalled
@@ -102,7 +122,12 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private FolderScanResult? _lastScanResult;
 
-    public UpscalerViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
+    private bool _queueing;
+
+        [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _useInputFolder;
+
+public UpscalerViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
         IThumbnailService thumbnails, IFilePickerService filePicker, IJobService jobs, IModelManager models,
         ISettingsService settings, IAppPaths paths, INavigationService navigation, IModelPanelService modelPanel,
         IDialogService dialogs, INotificationService notifications, IAppLogger logger)
@@ -207,7 +232,7 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _hasValidationErrors;
     [ObservableProperty] private bool _hasValidationWarnings;
     [ObservableProperty] private string _modelStatus = "Choose an AI model";
-    [ObservableProperty] private string _providerStatus = "Automatic provider selection";
+    [ObservableProperty] private string _providerStatus = Loc.T("Automatic provider selection");
     [ObservableProperty] private string _summary = "Import images to begin";
     [ObservableProperty] private string? _lastInputPath;
     [ObservableProperty] private string? _lastOutputPath;
@@ -243,8 +268,8 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
                 : Loc.T("Native scale");
     public bool HasSelectedModel => SelectedModel?.IsInstalled == true;
     public string SelectedModelDetail => SelectedModel is null
-        ? "No model selected"
-        : $"{SelectedModel.Architecture} · {SelectedModel.IntendedUse}";
+        ? Loc.T("No model selected")
+        : SelectedModel.MetadataDetail;
 
     public async Task InitializeAsync(UpscalerImportRequest? request = null)
     {
@@ -327,6 +352,9 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         foreach (var item in list) Providers.Add(item);
         SelectedProvider = Providers.FirstOrDefault(p => p.Kind == _settings.Settings.Upscaler.ExecutionProvider)
                            ?? Providers[0];
+        // ProviderChoice is a record: a rebuilt equal instance suppresses the
+        // setter notification after Clear(), leaving the ComboBox blank.
+        OnPropertyChanged(nameof(SelectedProvider));
         UpdateProviderStatus();
     }
 
@@ -337,6 +365,7 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         foreach (var format in _registry.ImageOutputFormats)
             OutputFormats.Add(new UpscaleFormatChoice(format.Id, format.DisplayName, format.NormalizedExtension, format.IsLossy, false));
         SelectedOutputFormat = OutputFormats.FirstOrDefault(f => f.Id == _settings.Settings.Upscaler.OutputFormatId) ?? OutputFormats[0];
+        OnPropertyChanged(nameof(SelectedOutputFormat));
     }
 
     private void RefreshModels()
@@ -358,6 +387,7 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
                         ?? Models.FirstOrDefault(m => m.IsInstalled)
                         ?? Models.FirstOrDefault(m => m.Id == desired)
                         ?? Models.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedModel));
         RefreshModelState();
     }
 
@@ -413,6 +443,7 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         SelectedNoiseLevel = NoiseLevels.FirstOrDefault(o => o.Value == previous)
                              ?? NoiseLevels.FirstOrDefault(o => o.Value == descriptor?.DefaultNoiseLevel)
                              ?? NoiseLevels.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedNoiseLevel));
         OnPropertyChanged(nameof(ShowNoiseLevel));
         OnPropertyChanged(nameof(NoiseLevelHint));
     }
@@ -454,7 +485,7 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         else
         {
             ProviderStatus = SelectedProvider.IsAvailable
-                ? SelectedProvider.Detail
+                ? Loc.T(SelectedProvider.Detail)
                 : Loc.F("{0} is not available on this system.", Loc.T(SelectedProvider.Label));
         }
         OnPropertyChanged(nameof(ProviderStatus));
@@ -522,25 +553,25 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
 
                 if (!info.IsReadable)
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, info.Error ?? "Unreadable image", false));
+                    skipped.Add(new ScanSkipItem(info.FileName, info.Error ?? Loc.T("Unreadable image"), false));
                 }
                 else if (info.Category != MediaCategory.Image)
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, "Not an image", true));
+                    skipped.Add(new ScanSkipItem(info.FileName, Loc.T("Not an image"), true));
                 }
                 else if (info.IsAnimated || info.IsMultipage)
                 {
                     skipped.Add(new ScanSkipItem(info.FileName,
-                        "Animated or multi-page images cannot be upscaled while preserving the original content.", true));
+                        Loc.T("Animated or multi-page images cannot be upscaled while preserving the original content."), true));
                 }
                 else if (info.IsVector)
                 {
                     skipped.Add(new ScanSkipItem(info.FileName,
-                        "Vector images must be rasterized in the image converter first.", true));
+                        Loc.T("Vector images must be rasterized in the image converter first."), true));
                 }
                 else if (Files.Any(f => string.Equals(f.FilePath, info.FilePath, StringComparison.OrdinalIgnoreCase)))
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, "Already in the list", false));
+                    skipped.Add(new ScanSkipItem(info.FileName, Loc.T("Already in the list"), false));
                 }
                 else
                 {
@@ -551,7 +582,11 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
                 ScanSummary = LocalizationService.F("Adding images… {0}/{1} · {2} ready", processed, candidates.Count, Files.Count);
             }
 
-            foreach (var item in skipped) Skipped.Add(item);
+            // CAI-28: dedupe repeated imports of the same skipped files.
+            foreach (var item in skipped)
+            {
+                if (!Skipped.Contains(item)) Skipped.Add(item);
+            }
             HasSkipped = Skipped.Count > 0;
             if (skipped.Count > 0)
             {
@@ -588,6 +623,9 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
     public async Task AddFolderAsync(string folder)
     {
         _lastScanResult = null;
+        // CAI-28: a new scan replaces prior skip results instead of appending.
+        Skipped.Clear();
+        HasSkipped = false;
         IsScanning = true;
         ScanSummary = Loc.T("Scanning folder…");
         HasScanSummary = true;
@@ -604,11 +642,19 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
                 PreserveFolderStructure = PreserveFolderStructure,
                 TargetCategory = MediaCategory.Image,
                 RejectAnimated = true,
-                RejectVector = true
+                RejectVector = true,
+                // CAI-28: never re-import previously generated outputs when
+                // the scanned tree contains the resolved output directory.
+                ExcludeDirectory = UseInputFolder && Files.Count > 0
+                    ? Path.GetDirectoryName(Files[0].FilePath) ?? OutputDirectory
+                    : OutputDirectory
             }, progress);
 
             foreach (var file in result.Files.Where(f => !f.IsSupported || !f.IsValid))
-                Skipped.Add(new ScanSkipItem(file.RelativePath, file.Reason ?? "Skipped", !file.IsSupported));
+            {
+                var skip = new ScanSkipItem(file.RelativePath, file.Reason ?? Loc.T("Skipped"), !file.IsSupported);
+                if (!Skipped.Contains(skip)) Skipped.Add(skip);
+            }
             foreach (var file in result.IncludedFiles)
             {
                 if (file.Info is null) continue;
@@ -730,6 +776,10 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task AddToQueueAsync()
     {
+        if (_queueing) return;
+        _queueing = true;
+        try
+        {
         if (Files.Count == 0)
         {
             await _dialogs.ShowMessageAsync("No images to upscale", "Add individual images or scan a folder first.");
@@ -806,6 +856,12 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
             _logger.LogError(ex, "Could not enqueue upscaling job");
             await _dialogs.ShowErrorAsync("Could not add the upscaling job", ex.Message, ex.ToString());
         }
+        }
+        finally
+        {
+            _queueing = false;
+            UpdateCanQueue();
+        }
     }
 
     private void RemoveFile(MediaFileViewModel file)
@@ -842,15 +898,16 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
 
     private void UpdateCanQueue()
     {
-        CanQueue = Files.Count > 0 && !IsScanning && !HasValidationErrors &&
+        CanQueue = !_queueing && Files.Count > 0 && !IsScanning && !HasValidationErrors &&
                    (!IsAi || SelectedModel?.IsInstalled == true);
     }
 
     private void ScheduleValidation()
     {
         if (!_initialized) return;
+        // CAI-17: cancel only; never dispose a CTS whose token an
+        // in-flight validation may still hold.
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _validationCts = new CancellationTokenSource();
         _ = ValidateAfterDelayAsync(_validationCts.Token);
     }
@@ -893,6 +950,9 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
                 PreserveRelativePaths = PreserveFolderStructure
             };
             var result = await _jobs.ValidateAsync(request, cancellationToken);
+            // CAI-15: a superseded validation must not overwrite the
+            // newest result (or clear its IsValidating flag in finally).
+            if (cancellationToken.IsCancellationRequested) return;
             SetValidation(result);
         }
         catch (OperationCanceledException)
@@ -905,7 +965,11 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsValidating = false;
+            // CAI-17: only the still-current validation clears the flag
+            // (a default token from queue-time revalidation also clears).
+            if (cancellationToken == default || _validationCts is null ||
+                cancellationToken == _validationCts.Token)
+                IsValidating = false;
         }
     }
 
@@ -939,7 +1003,11 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
             OutputQuality = (int)Math.Clamp(OutputQuality, 1, 100),
             PreserveAlpha = PreserveAlpha,
             PreserveIccProfile = PreserveIccProfile,
-            OutputDirectory = OutputDirectory,
+            OutputDirectory = UseInputFolder && Files.Count > 0
+                    ? Path.GetDirectoryName(Files[0].FilePath) ?? OutputDirectory
+                    : OutputDirectory,
+                HideOutputFiles = HideGeneratedFiles,
+                UseInputFolderAsOutput = UseInputFolder,
             CollisionPolicy = SelectedCollision?.Policy ?? CollisionPolicy.UniqueName,
             FileNameSuffix = FileNameSuffix,
             PreserveMetadata = PreserveMetadata
@@ -969,7 +1037,10 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         }
 
         if (!e.Job.IsTerminal) return;
-        var item = e.Job.Items.FirstOrDefault(i => i.State == JobItemState.Completed && i.OutputPath is not null);
+        // CAI-27: terminal jobs leave the tracked set; "compare last" means
+        // the LAST completed item, not the first.
+        _trackedJobs.Remove(e.Job.Id);
+        var item = e.Job.Items.LastOrDefault(i => i.State == JobItemState.Completed && i.OutputPath is not null);
         if (item?.OutputPath is not null)
         {
             LastInputPath = item.InputPath;
@@ -1084,6 +1155,5 @@ public sealed partial class UpscalerViewModel : ObservableObject, IDisposable
         _importCts?.Dispose();
         _importGate.Dispose();
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
     }
 }

@@ -1,5 +1,13 @@
 namespace PixelForge.Domain;
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum MediaCategory
 {
     Unknown = 0,
@@ -11,6 +19,14 @@ public enum MediaCategory
     Archive = 6
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Persisted as ordinals in SQLite as well as by name in JSON. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum OperationKind
 {
     ImageConvert = 0,
@@ -25,9 +41,18 @@ public enum OperationKind
     ImageProcess = 9,
     VideoProcess = 10,
     VideoUpscale = 11,
-    OcrDocument = 12
+    OcrDocument = 12,
+    GenerateImage = 13
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Persisted as ordinals in SQLite as well as by name in JSON. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum JobState
 {
     Pending = 0,
@@ -39,6 +64,14 @@ public enum JobState
     Interrupted = 6
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Persisted as ordinals in SQLite as well as by name in JSON. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum JobItemState
 {
     Pending = 0,
@@ -49,6 +82,14 @@ public enum JobItemState
     Skipped = 5
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum CollisionPolicy
 {
     UniqueName = 0,
@@ -56,6 +97,14 @@ public enum CollisionPolicy
     Overwrite = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ResamplingAlgorithm
 {
     NearestNeighbor = 0,
@@ -65,6 +114,14 @@ public enum ResamplingAlgorithm
     MitchellNetravali = 4
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ImageResizeMode
 {
     None = 0,
@@ -73,6 +130,14 @@ public enum ImageResizeMode
     Stretch = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum VideoResizeMode
 {
     None = 0,
@@ -81,12 +146,28 @@ public enum VideoResizeMode
     Stretch = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum TransparencyMode
 {
     Preserve = 0,
     Flatten = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum SubtitleMode
 {
     Copy = 0,
@@ -94,18 +175,42 @@ public enum SubtitleMode
     Drop = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum VideoRateControlMode
 {
     ConstantQuality = 0,
     Bitrate = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum AudioRateControlMode
 {
     ConstantBitrate = 0,
     VariableQuality = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ConversionPreset
 {
     Fast = 0,
@@ -113,25 +218,76 @@ public enum ConversionPreset
     HighQuality = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum UpscaleMethod
 {
     Traditional = 0,
     Ai = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ModelTask
 {
     ImageUpscale = 0,
     FrameInterpolation = 1,
-    ImageRestore = 2
+    ImageRestore = 2,
+    ImageGeneration = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
+public enum GenerationMode
+{
+    Create = 0,
+    Edit = 1,
+    Transform = 2,
+    Inpaint = 3,
+    Extend = 4,
+    Reference = 5
+}
+
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum CodecKind
 {
     Video = 0,
     Audio = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ExecutionProviderKind
 {
     Auto = 0,
@@ -140,14 +296,31 @@ public enum ExecutionProviderKind
     Vulkan = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ModelBackendKind
 {
     OnnxRuntime = 0,
     NcnnVulkan = 1,
     Python = 2,
-    LlamaCpp = 3
+    LlamaCpp = 3,
+    StableDiffusion = 4
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum OcrBackendKind
 {
     PpOcr = 0,
@@ -155,6 +328,14 @@ public enum OcrBackendKind
 }
 
 [Flags]
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum RateControlCapabilities
 {
     None = 0,
@@ -164,6 +345,14 @@ public enum RateControlCapabilities
     Lossless = 8
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ThemeMode
 {
     System = 0,
@@ -171,6 +360,14 @@ public enum ThemeMode
     Dark = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ModelAvailability
 {
     NotInstalled = 0,
@@ -181,6 +378,14 @@ public enum ModelAvailability
     Unavailable = 5
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ArchiveAction
 {
     Create = 0,
@@ -188,6 +393,14 @@ public enum ArchiveAction
     Extract = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum AudioToolOperation
 {
     NormalizeLoudness = 0,
@@ -200,12 +413,28 @@ public enum AudioToolOperation
     ExtractFromVideo = 7
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum NoiseReductionMethod
 {
     Spectral = 0,
     Rnnoise = 1
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum AudioMetadataMode
 {
     Preserve = 0,
@@ -213,6 +442,14 @@ public enum AudioMetadataMode
     RemoveAll = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum ImageToolOperation
 {
     Optimize = 0,
@@ -221,6 +458,14 @@ public enum ImageToolOperation
     EditMetadata = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum WatermarkKind
 {
     None = 0,
@@ -228,6 +473,14 @@ public enum WatermarkKind
     Image = 2
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum VideoToolOperation
 {
     Compress = 0,
@@ -244,6 +497,14 @@ public enum VideoToolOperation
     ResizeFrameRate = 11
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum VideoCompressionPreset
 {
     MaximumQuality = 0,
@@ -252,6 +513,14 @@ public enum VideoCompressionPreset
     WebOptimized = 3
 }
 
+/// <summary>
+/// Persisted by NAME in JSON (settings, pipeline, watch-folder and job
+/// payloads) via JsonStringEnumConverter. Member names AND
+/// ordinals are a persistence contract: never rename, reorder, or insert
+/// members. Append new members only, and extend the enum snapshot in
+/// DomainCoreCompatibilityTests deliberately in the same change. If a
+/// rename is ever unavoidable, ship it with a migration/legacy alias.
+/// </summary>
 public enum SubtitleToolMode
 {
     Extract = 0,

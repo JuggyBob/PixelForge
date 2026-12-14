@@ -61,12 +61,13 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
         {
             if (_initialized) return;
             Directory.CreateDirectory(RuntimeDirectory);
+            await ReconcileRuntimeDirectoryAsync(cancellationToken);
             var index = await LoadIndexAsync(cancellationToken);
             var installed = new List<InstalledNcnnRuntime>();
             foreach (var descriptor in NcnnRuntimeCatalog.All)
             {
-                var runtime = Inspect(descriptor, index.FirstOrDefault(i =>
-                    string.Equals(i.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase)));
+                var runtime = await InspectAsync(descriptor, index.FirstOrDefault(i =>
+                    string.Equals(i.Id, descriptor.Id, StringComparison.OrdinalIgnoreCase)), cancellationToken);
                 if (runtime is not null) installed.Add(runtime);
             }
 
@@ -184,6 +185,11 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
 
             Directory.CreateDirectory(tempExtract);
             await Task.Run(() => SafeExtractZip(tempZip, tempExtract), cancellationToken);
+            // SDR-07: write the integrity manifest BEFORE smoke-executing
+            // any extracted binary, so files a binary drops during its
+            // first run are never enrolled as trusted.
+            await RuntimeIntegrityManifest.WriteAsync(tempExtract, cancellationToken);
+
             var validation = await ValidateDirectoryAsync(descriptor, tempExtract, cancellationToken);
             if (!validation.IsValid)
             {
@@ -207,9 +213,17 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
             InstallDirectoryTransactional(tempExtract, finalDirectory);
             tempExtract = null;
 
-            var installed = Inspect(descriptor, new IndexEntry(descriptor.Id, descriptor.Version, hash, DateTimeOffset.Now));
-            if (installed is null)
-                return new NcnnRuntimeDownloadResult { Success = false, Error = "The runtime was installed but could not be validated." };
+            var installed = await InspectAsync(descriptor, new IndexEntry(descriptor.Id, descriptor.Version, hash, DateTimeOffset.Now), cancellationToken);
+            if (installed is null || !installed.IsValid)
+            {
+                _logger.LogWarning("Installed NCNN runtime {Runtime} failed post-install manifest verification: {Error}", descriptor.Id, installed?.ValidationError);
+                return new NcnnRuntimeDownloadResult
+                {
+                    Success = false,
+                    Error = "The runtime was installed but could not be validated.",
+                    Details = installed?.ValidationError
+                };
+            }
 
             lock (_lock)
             {
@@ -242,6 +256,8 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
             if (tempZip is not null && !preservePartial)
             {
                 try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                // B10: do not leave orphaned resume metadata for a failed download.
+                try { if (File.Exists(tempZip + ".resume.json")) File.Delete(tempZip + ".resume.json"); } catch { }
             }
             if (tempExtract is not null && !preservePartial)
             {
@@ -319,7 +335,8 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
         }
     }
 
-    private InstalledNcnnRuntime? Inspect(NcnnRuntimeDescriptor descriptor, IndexEntry? entry)
+    private async Task<InstalledNcnnRuntime?> InspectAsync(NcnnRuntimeDescriptor descriptor, IndexEntry? entry,
+        CancellationToken cancellationToken)
     {
         var directory = Path.Combine(RuntimeDirectory, descriptor.InstallDirectoryName);
         if (!Directory.Exists(directory)) return null;
@@ -330,6 +347,14 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
             .FirstOrDefault(path => !File.Exists(path));
         if (missing is not null) return null;
 
+        // Presence alone never marks a runtime valid: every executable/DLL
+        // must match the manifest recorded at install. A missing manifest
+        // (pre-manifest legacy install) is untrusted and surfaces as
+        // IsValid=false so the UI offers the download/repair flow, which
+        // re-downloads the hash-pinned ZIP and writes a fresh manifest.
+        var (manifestOk, manifestError, manifestMigrated) = await RuntimeIntegrityManifest.VerifyOrMigrateLegacyAsync(directory, cancellationToken);
+        if (manifestMigrated)
+            _logger.LogWarning("Runtime integrity manifest for {Directory} was migrated to full payload coverage (legacy install)", directory);
         return new InstalledNcnnRuntime
         {
             Descriptor = descriptor,
@@ -339,7 +364,8 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
                 .Sum(path => new FileInfo(path).Length),
             ActualSha256 = entry?.Sha256 ?? descriptor.Sha256,
             InstalledAt = entry?.InstalledAt ?? Directory.GetCreationTime(directory),
-            IsValid = true
+            IsValid = manifestOk,
+            ValidationError = manifestOk ? null : manifestError
         };
     }
 
@@ -364,6 +390,25 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
                 ValidationError = missing is null
                     ? "The runtime executable is missing."
                     : $"A required model file is missing: {missing}"
+            };
+        }
+
+        // Never execute an unverified binary: the manifest must verify
+        // before the -h smoke test runs against an installed directory.
+        var (manifestOk, manifestError) = await RuntimeIntegrityManifest.VerifyAsync(directory, cancellationToken);
+        if (!manifestOk)
+        {
+            return new InstalledNcnnRuntime
+            {
+                Descriptor = descriptor,
+                InstallDirectory = directory,
+                ExecutablePath = executable,
+                SizeBytes = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                    .Sum(path => new FileInfo(path).Length),
+                ActualSha256 = entry?.Sha256 ?? descriptor.Sha256,
+                InstalledAt = entry?.InstalledAt ?? DateTimeOffset.Now,
+                IsValid = false,
+                ValidationError = manifestError
             };
         }
 
@@ -392,6 +437,9 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
         };
     }
 
+    // Runs only against a freshly extracted directory whose ZIP hash was
+    // already verified against the catalog; installed-directory validation
+    // goes through InspectAndValidateAsync (manifest first, then smoke test).
     private async Task<InstalledNcnnRuntime> ValidateDirectoryAsync(NcnnRuntimeDescriptor descriptor,
         string directory, CancellationToken cancellationToken)
     {
@@ -445,9 +493,21 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
     {
         using var archive = ZipFile.OpenRead(zipPath);
         var root = Path.GetFullPath(destination) + Path.DirectorySeparatorChar;
+        // SDR-08: bound entry count + expanded size so a compromised
+        // update zip cannot fill the disk before checksums matter.
+        var entryCount = 0;
+        long totalExpanded = 0;
+        const int maxEntries = 100_000;
+        const long maxExpandedBytes = 2L * 1024 * 1024 * 1024;
         foreach (var entry in archive.Entries)
         {
             if (string.IsNullOrWhiteSpace(entry.FullName)) continue;
+            entryCount++;
+            if (entryCount > maxEntries)
+                throw new InvalidDataException("The runtime archive exceeds safety limits (too many entries).");
+            if (entry.Length > maxExpandedBytes - totalExpanded)
+                throw new InvalidDataException("The runtime archive exceeds safety limits (expanded size).");
+            totalExpanded += entry.Length;
             var target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
             if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(target, Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase))
@@ -494,6 +554,71 @@ public sealed class NcnnRuntimeManager : INcnnRuntimeManager
         {
             _logger.LogWarning(ex, "Could not save the installed NCNN runtime index");
         }
+    }
+
+    // SDR-20: startup reconciliation under the gate (no download/install
+    // can be in flight). Restores a manifest-valid .backup when the
+    // destination is missing (crash between the transactional moves),
+    // deletes stale .backup copies when the destination exists, and sweeps
+    // .extract staging directories and .download.zip partials.
+    private async Task ReconcileRuntimeDirectoryAsync(CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(RuntimeDirectory)) return;
+
+        foreach (var directory in Directory.GetDirectories(RuntimeDirectory))
+        {
+            var name = Path.GetFileName(directory);
+            if (name.EndsWith(".extract", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Sweeping stale Ncnn runtime staging directory {Path}", directory);
+                TryDeleteDirectory(directory);
+            }
+            else if (name.EndsWith(".backup", StringComparison.OrdinalIgnoreCase))
+            {
+                var destination = directory[..^".backup".Length];
+                if (Directory.Exists(destination))
+                {
+                    _logger.LogInformation("Sweeping stale Ncnn runtime backup {Path}", directory);
+                    TryDeleteDirectory(directory);
+                }
+                else
+                {
+                    var (ok, error) = await RuntimeIntegrityManifest.VerifyAsync(directory, cancellationToken);
+                    if (ok)
+                    {
+                        Directory.Move(directory, destination);
+                        _logger.LogWarning("Restored Ncnn runtime backup {Backup} to {Destination} after an interrupted install", directory, destination);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Ncnn runtime backup {Backup} was not restored because it failed integrity verification: {Error}",
+                            directory, error);
+                    }
+                }
+            }
+        }
+
+        foreach (var file in Directory.GetFiles(RuntimeDirectory))
+        {
+            var name = Path.GetFileName(file);
+            if (name.EndsWith(".download.zip", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".download.zip.resume.json", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogInformation("Sweeping stale Ncnn runtime download partial {Path}", file);
+                TryDeleteFile(file);
+            }
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
     private static void InstallDirectoryTransactional(string staging, string destination)

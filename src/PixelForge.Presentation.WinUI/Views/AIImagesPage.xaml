@@ -1,0 +1,648 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="PixelForge.Presentation.Views.AIImagesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:loc="using:PixelForge.Presentation.Localization"
+    xmlns:controls="using:PixelForge.Presentation.Controls"
+    NavigationCacheMode="Required"
+    AllowDrop="True"
+    DragOver="OnDragOver"
+    Drop="OnDrop"
+    Background="Transparent">
+
+    <Page.Resources>
+        <!-- Gallery ListViewItem: the default template paints selection as a
+             short accent bar on the left edge only. This template removes
+             that indicator entirely; the selected thumbnail outline is drawn
+             by the item template (IsSelected overlay Border) so it follows
+             the thumbnail's rounded geometry exactly. -->
+        <Style x:Key="AiGalleryItemStyle" TargetType="ListViewItem">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="0,0,8,0" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListViewItem">
+                        <Grid x:Name="Root" Background="Transparent">
+                            <ContentPresenter x:Name="ContentPresenter"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              Margin="{TemplateBinding Padding}"
+                                              Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}" />
+                            <Border x:Name="FocusVisualPrimary" BorderBrush="{ThemeResource AccentTextBrush}"
+                                    BorderThickness="2" CornerRadius="8" Margin="1" Opacity="0" IsHitTestVisible="False" />
+                            <Border x:Name="FocusVisualSecondary" BorderBrush="{ThemeResource AccentTextBrush}"
+                                    BorderThickness="1" CornerRadius="8" Margin="1" Opacity="0" IsHitTestVisible="False" />
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver" />
+                                    <VisualState x:Name="Selected" />
+                                    <VisualState x:Name="SelectedPointerOver" />
+                                    <VisualState x:Name="SelectedUnfocused" />
+                                </VisualStateGroup>
+                                <VisualStateGroup x:Name="FocusStates">
+                                    <VisualState x:Name="Focused">
+                                        <VisualState.Setters>
+                                            <Setter Target="FocusVisualPrimary.Opacity" Value="1" />
+                                            <Setter Target="FocusVisualSecondary.Opacity" Value="1" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Unfocused">
+                                        <VisualState.Setters>
+                                            <Setter Target="FocusVisualPrimary.Opacity" Value="0" />
+                                            <Setter Target="FocusVisualSecondary.Opacity" Value="0" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Page.Resources>
+
+    <Grid>
+        <Grid x:Name="WorkspaceRoot" Padding="28,22,28,24" RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <Grid Grid.Row="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="3">
+                    <TextBlock loc:Loc.Text="AI Images" Style="{StaticResource PageTitleTextStyle}"
+                               AutomationProperties.AutomationId="AiImagesPage" />
+                    <TextBlock loc:Loc.Text="Generate and edit images locally with stable-diffusion.cpp."
+                               Style="{StaticResource PageSubtitleTextStyle}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Border Style="{StaticResource StatusPillStyle}">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <Ellipse Width="7" Height="7" Fill="{ThemeResource AccentPrimaryBrush}" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding RuntimeStatusText, Converter={StaticResource Localize}}" FontSize="11"
+                                       MaxWidth="360" TextTrimming="CharacterEllipsis"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+
+            <!-- Blocked / workspace -->
+            <Grid Grid.Row="1">
+                <!-- Runtime missing -->
+                <Border Style="{StaticResource SectionCardStyle}" Padding="28" MaxWidth="900"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Visibility="{Binding IsRuntimeAvailable, Converter={StaticResource InverseBoolToVisibility}}">
+                    <StackPanel Spacing="12">
+                        <FontIcon Glyph="&#xE7BA;" FontSize="30" Foreground="{ThemeResource WarningBrush}" HorizontalAlignment="Center" />
+                        <TextBlock loc:Loc.Text="Stable Diffusion runtime not installed" Style="{StaticResource SectionTitleTextStyle}"
+                                   TextAlignment="Center" />
+                        <TextBlock Text="{Binding RuntimeDetailText, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}"
+                                   TextAlignment="Center" TextWrapping="Wrap" />
+                        <ProgressBar Minimum="0" Maximum="100" Value="{Binding RuntimeDownloadPercent}"
+                                     Visibility="{Binding IsDownloadingRuntime, Converter={StaticResource BoolToVisibility}}" />
+                        <TextBlock Text="{Binding RuntimeDownloadProgressText}" Style="{StaticResource CaptionTextStyle}"
+                                   TextAlignment="Center"
+                                   Visibility="{Binding IsDownloadingRuntime, Converter={StaticResource BoolToVisibility}}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                            <TextBlock loc:Loc.Text="Runtime backend" Style="{StaticResource CaptionTextStyle}" VerticalAlignment="Center" />
+                            <ComboBox ItemsSource="{Binding RuntimeBackendOptions}" SelectedItem="{Binding SelectedRuntimeBackend, Mode=TwoWay}"
+                                      DisplayMemberPath="DisplayLabel" MinWidth="170" AutomationProperties.AutomationId="AiRuntimeBackend" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                            <Button loc:Loc.Content="Download sd.cpp runtime" Style="{StaticResource PrimaryButtonStyle}"
+                                    Command="{Binding DownloadRuntimeCommand}" AutomationProperties.AutomationId="AiRuntimeDownload" />
+                            <Button loc:Loc.Content="Browse models" Style="{StaticResource SecondaryButtonStyle}" MinWidth="170"
+                                    Command="{Binding ShowBrowserCommand}" />
+                            <Button loc:Loc.Content="Check for updates" Style="{StaticResource SecondaryButtonStyle}" MinWidth="170"
+                                    Command="{Binding UpdateRuntimeCommand}" AutomationProperties.AutomationId="AiRuntimeUpdateCheck" />
+                            <Button loc:Loc.Content="Open Settings" Style="{StaticResource SecondaryButtonStyle}" MinWidth="170"
+                                    Command="{Binding OpenSettingsCommand}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Workspace -->
+                <Grid ColumnSpacing="16" Visibility="{Binding IsRuntimeAvailable, Converter={StaticResource BoolToVisibility}}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="420" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Controls -->
+                    <Border Grid.Column="0" Style="{StaticResource SectionCardStyle}" Padding="0">
+                        <Grid RowSpacing="0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Padding="18,16,18,10" Spacing="2">
+                                <TextBlock loc:Loc.Text="Image generation settings" Style="{StaticResource SectionTitleTextStyle}" />
+                                <TextBlock loc:Loc.Text="One workspace for every AI image mode."
+                                           Style="{StaticResource CaptionTextStyle}" />
+                            </StackPanel>
+                            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,18,18">
+                                <StackPanel Spacing="15">
+                                    <!-- Model -->
+                                    <StackPanel Spacing="4">
+                                        <TextBlock loc:Loc.Text="Image model" Style="{StaticResource CaptionTextStyle}" />
+                                        <ComboBox ItemsSource="{Binding InstalledModels}" SelectedItem="{Binding SelectedModel, Mode=TwoWay}"
+                                                  DisplayMemberPath="Name" HorizontalAlignment="Stretch"
+                                                  Visibility="{Binding IsUpscaleMode, Converter={StaticResource InverseBoolToVisibility}}"
+                                                  loc:Loc.AutomationName="Image model"
+                                                  AutomationProperties.AutomationId="AiModelPicker" />
+                                        <ComboBox ItemsSource="{Binding UpscaleModels}" SelectedItem="{Binding SelectedUpscaleModel, Mode=TwoWay}"
+                                                  DisplayMemberPath="Name" HorizontalAlignment="Stretch"
+                                                  Visibility="{Binding IsUpscaleMode, Converter={StaticResource BoolToVisibility}}"
+                                                  loc:Loc.AutomationName="AI upscale model"
+                                                  AutomationProperties.AutomationId="AiUpscaleModelPicker" />
+                                        <TextBlock Text="{Binding ModelDetailText, Converter={StaticResource Localize}}"
+                                                   Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                        <TextBlock loc:Loc.Text="No image model installed yet. Use Explore models to download one."
+                                                   Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap"
+                                                   Visibility="{Binding ShowNoSdModelsHint, Converter={StaticResource BoolToVisibility}}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Button loc:Loc.Content="Explore models" Style="{StaticResource SecondaryButtonStyle}"
+                                                    Command="{Binding ShowBrowserCommand}" AutomationProperties.AutomationId="AiExploreModels" />
+                                            <Button loc:Loc.Content="Import folder" Style="{StaticResource SecondaryButtonStyle}"
+                                                    Command="{Binding ImportFolderCommand}" AutomationProperties.AutomationId="AiImportFolder" />
+                                            <Button loc:Loc.Content="Manage models" Style="{StaticResource SecondaryButtonStyle}"
+                                                    Command="{Binding ManageModelsCommand}" />
+                                        </StackPanel>
+                                    <StackPanel Spacing="4" Visibility="{Binding IsImportingFolder, Converter={StaticResource BoolToVisibility}}">
+                                        <ProgressBar Minimum="0" Maximum="1" Height="5" Value="{Binding ImportProgressFraction, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding ImportProgressText, Converter={StaticResource Localize}}"
+                                                   Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    </StackPanel>
+
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Text="{Binding ModeTitle}" Style="{StaticResource SectionTitleTextStyle}" />
+                                        <TextBlock Text="{Binding ModeSubtitle}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+
+                                    <!-- Presets -->
+                                    <StackPanel Spacing="4" Visibility="{Binding IsUpscaleMode, Converter={StaticResource InverseBoolToVisibility}}">
+                                        <TextBlock loc:Loc.Text="Preset" Style="{StaticResource CaptionTextStyle}" />
+                                        <Grid ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <ComboBox ItemsSource="{Binding Presets}" SelectedItem="{Binding SelectedPreset, Mode=TwoWay}"
+                                                      DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch"
+                                                      AutomationProperties.AutomationId="AiPresetPicker" />
+                                            <Button Grid.Column="1" Style="{StaticResource IconButtonStyle}" Command="{Binding SavePresetCommand}"
+                                                    loc:Loc.ToolTip="Save preset" loc:Loc.AutomationName="Save preset"
+                                                    AutomationProperties.AutomationId="AiSavePreset">
+                                                <FontIcon Glyph="&#xE74E;" FontSize="14" />
+                                            </Button>
+                                            <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Command="{Binding DeletePresetCommand}"
+                                                    loc:Loc.ToolTip="Delete preset" loc:Loc.AutomationName="Delete preset"
+                                                    AutomationProperties.AutomationId="AiDeletePreset">
+                                                <FontIcon Glyph="&#xE74D;" FontSize="14" />
+                                            </Button>
+                                        </Grid>
+                                        <TextBox Text="{Binding PresetNameText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 loc:Loc.Placeholder="Preset name (optional)" AutomationProperties.AutomationId="AiPresetName" />
+                                    </StackPanel>
+
+                                    <!-- Source image -->
+                                    <StackPanel Spacing="6" Visibility="{Binding HasSourceMode, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock loc:Loc.Text="Source image" Style="{StaticResource CaptionTextStyle}" />
+                                        <Border Background="{ThemeResource DropZoneBackgroundBrush}" BorderBrush="{ThemeResource DropZoneBorderBrush}"
+                                                BorderThickness="1" CornerRadius="9" Padding="12" MinHeight="110"
+                                                Tapped="OnSourceZoneTapped">
+                                            <Grid>
+                                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8"
+                                                            Visibility="{Binding HasSourceImage, Converter={StaticResource InverseBoolToVisibility}}">
+                                                    <FontIcon Glyph="&#xE71E;" FontSize="24" Foreground="{ThemeResource AccentTextBrush}" HorizontalAlignment="Center" />
+                                                    <TextBlock loc:Loc.Text="Drop an image here or click to choose" FontSize="13" FontWeight="SemiBold"
+                                                               HorizontalAlignment="Center" TextAlignment="Center" />
+                                                    <Button loc:Loc.Content="Choose image" Style="{StaticResource SecondaryButtonStyle}"
+                                                            Command="{Binding BrowseSourceCommand}" HorizontalAlignment="Center" />
+                                                </StackPanel>
+                                                <StackPanel Spacing="8" Visibility="{Binding HasSourceImage, Converter={StaticResource BoolToVisibility}}">
+                                                    <Image Source="{Binding SourcePreview}" Height="130" Stretch="Uniform" HorizontalAlignment="Center" />
+                                                    <TextBlock Text="{Binding SourceImagePath, Converter={StaticResource Localize}}" FontSize="11"
+                                                               TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" />
+                                                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                                        <Button loc:Loc.Content="Change image" Style="{StaticResource SecondaryButtonStyle}"
+                                                                Command="{Binding BrowseSourceCommand}" />
+                                                        <Button Style="{StaticResource IconButtonStyle}" Command="{Binding RemoveSourceCommand}"
+                                                                loc:Loc.ToolTip="Remove source image" loc:Loc.AutomationName="Remove source image">
+                                                            <FontIcon Glyph="&#xE711;" FontSize="12" />
+                                                        </Button>
+                                                    </StackPanel>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </StackPanel>
+
+                                    <!-- Reference images -->
+                                    <StackPanel Spacing="6" Visibility="{Binding IsReferenceMode, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock loc:Loc.Text="Reference images" Style="{StaticResource CaptionTextStyle}" />
+                                        <Border Background="{ThemeResource DropZoneBackgroundBrush}" BorderBrush="{ThemeResource DropZoneBorderBrush}"
+                                                BorderThickness="1" CornerRadius="9" Padding="12" MinHeight="110"
+                                                Tapped="OnReferenceZoneTapped">
+                                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                                                <FontIcon Glyph="&#xE71E;" FontSize="24" Foreground="{ThemeResource AccentTextBrush}" HorizontalAlignment="Center" />
+                                                <TextBlock loc:Loc.Text="Drop reference images here or click to add" FontSize="13" FontWeight="SemiBold"
+                                                           HorizontalAlignment="Center" TextAlignment="Center" />
+                                                <Button loc:Loc.Content="Add images" Style="{StaticResource SecondaryButtonStyle}"
+                                                        Command="{Binding BrowseReferenceCommand}" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Border>
+                                        <ItemsControl ItemsSource="{Binding ReferenceImages}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid ColumnSpacing="10" Padding="4,5" Margin="0,0,0,4"
+                                                          BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="48" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Width="48" Height="48" CornerRadius="7" Background="{ThemeResource SubtleSurfaceBrush}">
+                                                            <Image Source="{Binding Preview}" Stretch="UniformToFill" />
+                                                        </Border>
+                                                        <TextBlock Grid.Column="1" Text="{Binding FileName, Converter={StaticResource Localize}}"
+                                                                   FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                        <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Command="{Binding RemoveCommand}"
+                                                                loc:Loc.ToolTip="Remove reference image" loc:Loc.AutomationName="Remove reference image">
+                                                            <FontIcon Glyph="&#xE711;" FontSize="12" />
+                                                        </Button>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+
+                                    <!-- Output -->
+                                    <StackPanel Spacing="8">
+                                        <TextBlock loc:Loc.Text="Output" Style="{StaticResource SectionTitleTextStyle}" />
+                                        <StackPanel Spacing="4" Visibility="{Binding ShowOutputFolder, Converter={StaticResource BoolToVisibility}}">
+                                            <TextBlock loc:Loc.Text="Output folder" Style="{StaticResource CaptionTextStyle}" />
+                                            <Grid ColumnSpacing="6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox Text="{Binding OutputDirectoryText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         AutomationProperties.AutomationId="AiOutputFolder" />
+                                                <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
+                                                        Command="{Binding ChooseOutputCommand}" />
+                                            </Grid>
+                                        </StackPanel>
+                                        <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                                  IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                                  Visibility="{Binding HasSourceMode, Converter={StaticResource BoolToVisibility}}"
+                                                  AutomationProperties.AutomationId="AiUseInputFolder" />
+                                        <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                                  IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                                  AutomationProperties.AutomationId="AiHideGenerated" />
+                                    </StackPanel>
+
+                                    <!-- Generation controls (not used by Upscale) -->
+                                    <StackPanel Spacing="15" Visibility="{Binding IsUpscaleMode, Converter={StaticResource InverseBoolToVisibility}}">
+                                        <StackPanel Spacing="4">
+                                            <TextBlock loc:Loc.Text="Prompt" Style="{StaticResource CaptionTextStyle}" />
+                                            <TextBox Text="{Binding Prompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     AcceptsReturn="True" TextWrapping="Wrap" MinHeight="84"
+                                                     loc:Loc.Placeholder="A lighthouse on a rocky coast at dawn, cinematic light"
+                                                     AutomationProperties.AutomationId="AiPrompt" />
+                                        </StackPanel>
+
+                                        <Expander loc:Loc.Header="Negative prompt" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
+                                            <TextBox Text="{Binding NegativePrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     AcceptsReturn="True" TextWrapping="Wrap" MinHeight="84" HorizontalAlignment="Stretch"
+                                                     loc:Loc.Placeholder="blurry, low quality, distorted"
+                                                     AutomationProperties.AutomationId="AiNegativePrompt" />
+                                        </Expander>
+
+                                        <StackPanel Spacing="6" Visibility="{Binding ShowStrength, Converter={StaticResource BoolToVisibility}}">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Strength" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding StrengthText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="1" StepFrequency="0.05" Value="{Binding Strength, Mode=TwoWay}" />
+                                            <TextBlock loc:Loc.Text="How much the result may depart from the source image."
+                                                       Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="10" Visibility="{Binding IsExtendMode, Converter={StaticResource BoolToVisibility}}">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Extend left" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding ExtendLeftText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="1024" StepFrequency="32" Value="{Binding ExtendLeft, Mode=TwoWay}" />
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Extend right" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding ExtendRightText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="1024" StepFrequency="32" Value="{Binding ExtendRight, Mode=TwoWay}" />
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Extend top" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding ExtendTopText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="1024" StepFrequency="32" Value="{Binding ExtendTop, Mode=TwoWay}" />
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Extend bottom" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding ExtendBottomText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="1024" StepFrequency="32" Value="{Binding ExtendBottom, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="10" Visibility="{Binding IsInpaintMode, Converter={StaticResource BoolToVisibility}}">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Brush size" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding BrushSizeText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="4" Maximum="80" StepFrequency="2" Value="{Binding BrushSize, Mode=TwoWay}" />
+                                            <ToggleSwitch loc:Loc.Header="Erase mask" IsOn="{Binding IsEraseMask, Mode=TwoWay}" />
+                                            <Button loc:Loc.Content="Clear mask" Style="{StaticResource SecondaryButtonStyle}"
+                                                    Command="{Binding ClearMaskCommand}" HorizontalAlignment="Left" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock loc:Loc.Text="Aspect ratio" Style="{StaticResource CaptionTextStyle}" />
+                                            <Grid ColumnSpacing="6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <ComboBox ItemsSource="{Binding AspectOptions}" SelectedItem="{Binding SelectedAspect, Mode=TwoWay}"
+                                                          DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch"
+                                                          AutomationProperties.AutomationId="AiAspectRatio" />
+                                                <Button Grid.Column="1" loc:Loc.Content="Swap" Style="{StaticResource SecondaryButtonStyle}"
+                                                        Command="{Binding SwapDimensionsCommand}"
+                                                        loc:Loc.ToolTip="Swap width and height" AutomationProperties.AutomationId="AiSwapDimensions" />
+                                            </Grid>
+                                        </StackPanel>
+
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Spacing="4">
+                                                <TextBlock loc:Loc.Text="Width" Style="{StaticResource CaptionTextStyle}" />
+                                                <ComboBox IsEditable="True" ItemsSource="{Binding ResolutionOptions}"
+                                                          SelectedItem="{Binding WidthText, Mode=TwoWay}"
+                                                          Text="{Binding WidthText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                          HorizontalAlignment="Stretch" AutomationProperties.AutomationId="AiWidth" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Spacing="4">
+                                                <TextBlock loc:Loc.Text="Height" Style="{StaticResource CaptionTextStyle}" />
+                                                <ComboBox IsEditable="True" ItemsSource="{Binding ResolutionOptions}"
+                                                          SelectedItem="{Binding HeightText, Mode=TwoWay}"
+                                                          Text="{Binding HeightText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                          HorizontalAlignment="Stretch" AutomationProperties.AutomationId="AiHeight" />
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <StackPanel Spacing="6">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Steps" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding StepsText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="1" Maximum="150" StepFrequency="1" Value="{Binding Steps, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="6">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Guidance" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding GuidanceText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="0" Maximum="30" StepFrequency="0.5" Value="{Binding Guidance, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="6">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Batch size" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding BatchCountText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="1" Maximum="16" StepFrequency="1" Value="{Binding BatchCount, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="6">
+                                            <Grid>
+                                                <TextBlock loc:Loc.Text="Runs" Style="{StaticResource CaptionTextStyle}" />
+                                                <TextBlock Text="{Binding RunsText}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                            </Grid>
+                                            <Slider Minimum="1" Maximum="8" StepFrequency="1" Value="{Binding Runs, Mode=TwoWay}" />
+                                            <TextBlock loc:Loc.Text="Total images = batch size × runs; each image is queued as its own job so seeds can differ."
+                                                       Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock loc:Loc.Text="Seed" Style="{StaticResource CaptionTextStyle}" />
+                                            <Grid ColumnSpacing="6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox Text="{Binding SeedText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         loc:Loc.Placeholder="Leave empty for random"
+                                                         AutomationProperties.AutomationId="AiSeed" />
+                                                <Button Grid.Column="1" Style="{StaticResource IconButtonStyle}" Command="{Binding RandomizeSeedCommand}"
+                                                        loc:Loc.ToolTip="Random seed" loc:Loc.AutomationName="Random seed"
+                                                        AutomationProperties.AutomationId="AiRandomSeed">
+                                                    <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                                                </Button>
+                                                <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Command="{Binding ReuseLastSeedCommand}"
+                                                        IsEnabled="{Binding HasLastSeed}"
+                                                        loc:Loc.ToolTip="Reuse last seed" loc:Loc.AutomationName="Reuse last seed"
+                                                        AutomationProperties.AutomationId="AiReuseSeed">
+                                                    <FontIcon Glyph="&#xE81C;" FontSize="14" />
+                                                </Button>
+                                            </Grid>
+                                        </StackPanel>
+
+                                        <Expander loc:Loc.Header="Advanced" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="False">
+                                            <StackPanel Spacing="10">
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock loc:Loc.Text="Sampler" Style="{StaticResource CaptionTextStyle}" />
+                                                    <ComboBox IsEditable="True" ItemsSource="{Binding SamplerOptions}"
+                                                              SelectedItem="{Binding SamplerText, Mode=TwoWay}"
+                                                              Text="{Binding SamplerText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                              HorizontalAlignment="Stretch" AutomationProperties.AutomationId="AiSampler" />
+                                                </StackPanel>
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock loc:Loc.Text="Scheduler" Style="{StaticResource CaptionTextStyle}" />
+                                                    <ComboBox IsEditable="True" ItemsSource="{Binding SchedulerOptions}"
+                                                              SelectedItem="{Binding SchedulerText, Mode=TwoWay}"
+                                                              Text="{Binding SchedulerText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                              HorizontalAlignment="Stretch" AutomationProperties.AutomationId="AiScheduler" />
+                                                </StackPanel>
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock loc:Loc.Text="Execution provider" Style="{StaticResource CaptionTextStyle}" />
+                                                    <ComboBox ItemsSource="{Binding ExecutionProviderOptions}"
+                                                              SelectedItem="{Binding SelectedExecutionProvider, Mode=TwoWay}"
+                                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch"
+                                                              AutomationProperties.AutomationId="AiExecutionProvider" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Expander>
+                                    </StackPanel>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+                    </Border>
+
+                    <!-- Canvas / gallery -->
+                    <Border Grid.Column="1" Style="{StaticResource SectionCardStyle}" Padding="16">
+                        <Grid>
+                        <!-- Inpaint painting surface -->
+                        <Grid RowSpacing="10" Visibility="{Binding IsInpaintMode, Converter={StaticResource BoolToVisibility}}">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock loc:Loc.Text="Paint the mask" Style="{StaticResource SectionTitleTextStyle}" />
+                                <TextBlock loc:Loc.Text="Painted areas are regenerated from your prompt. Use Erase mask to remove strokes, or Clear mask to start over."
+                                           Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Border Grid.Row="1" Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="9" Padding="8">
+                                <Grid>
+                                    <Image x:Name="AiSourcePreviewImage" Source="{Binding SourcePreview}" Stretch="Uniform" />
+                                    <Canvas x:Name="AiInpaintCanvas" Background="Transparent" SizeChanged="OnInpaintCanvasSizeChanged"
+                                            AutomationProperties.AutomationId="AiInpaintCanvas"
+                                            PointerPressed="OnInpaintPointerPressed"
+                                            PointerMoved="OnInpaintPointerMoved"
+                                            PointerReleased="OnInpaintPointerReleased"
+                                            PointerCanceled="OnInpaintPointerReleased" />
+                                    <TextBlock loc:Loc.Text="Choose a source image to start painting"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               Style="{StaticResource CaptionTextStyle}"
+                                               Visibility="{Binding HasSourceImage, Converter={StaticResource InverseBoolToVisibility}}" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- Preview / gallery -->
+                        <Grid RowSpacing="10" Visibility="{Binding IsInpaintMode, Converter={StaticResource InverseBoolToVisibility}}">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Spacing="2">
+                                <TextBlock loc:Loc.Text="Results" Style="{StaticResource SectionTitleTextStyle}" />
+                                <TextBlock Text="{Binding JobStatusText, Converter={StaticResource Localize}}"
+                                           Style="{StaticResource CaptionTextStyle}"
+                                           Visibility="{Binding JobStatusText, Converter={StaticResource StringToVisibility}}" />
+                            </StackPanel>
+                            <Grid Grid.Row="1">
+                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="420"
+                                            Visibility="{Binding HasGalleryItems, Converter={StaticResource InverseBoolToVisibility}}">
+                                    <Border Background="{ThemeResource AccentSubtleBrush}" Width="62" Height="62" CornerRadius="16" HorizontalAlignment="Center">
+                                        <FontIcon Glyph="&#xE71E;" FontSize="28" Foreground="{ThemeResource AccentTextBrush}" />
+                                    </Border>
+                                    <TextBlock loc:Loc.Text="Select an image model to create an image" FontSize="16" FontWeight="SemiBold"
+                                               HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+                                    <TextBlock loc:Loc.Text="Generated images will appear here."
+                                               Style="{StaticResource CaptionTextStyle}" HorizontalAlignment="Center" TextAlignment="Center" />
+                                </StackPanel>
+                                <Image Source="{Binding LivePreviewImage}" Stretch="Uniform" MaxHeight="420"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Visibility="{Binding LivePreviewImage, Converter={StaticResource NullToVisibility}}" />
+                                <Image Source="{Binding SelectedGalleryItem.Preview}" Stretch="Uniform"
+                                       Visibility="{Binding HasGalleryItems, Converter={StaticResource BoolToVisibility}}" />
+                            </Grid>
+                            <ListView Grid.Row="2" ItemsSource="{Binding GalleryItems}" SelectedItem="{Binding SelectedGalleryItem, Mode=TwoWay}"
+                                      ItemContainerStyle="{StaticResource AiGalleryItemStyle}"
+                                      SelectionMode="Single" Height="96"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                      ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                      ScrollViewer.HorizontalScrollMode="Auto"
+                                      ScrollViewer.VerticalScrollMode="Disabled"
+                                      Visibility="{Binding HasGalleryItems, Converter={StaticResource BoolToVisibility}}">
+                                <ListView.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Horizontal" />
+                                    </ItemsPanelTemplate>
+                                </ListView.ItemsPanel>
+                                <ListView.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Spacing="3" Width="92">
+                                            <Grid Width="92" Height="64">
+                                                <Border CornerRadius="6" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="1" Background="{ThemeResource SubtleSurfaceBrush}">
+                                                    <Image Source="{Binding Preview}" Stretch="UniformToFill" />
+                                                </Border>
+                                                <Border CornerRadius="6" BorderBrush="{ThemeResource AccentTextBrush}" BorderThickness="2"
+                                                        Visibility="{Binding IsSelected, Converter={StaticResource BoolToVisibility}}" IsHitTestVisible="False" />
+                                            </Grid>
+                                            <TextBlock Text="{Binding FileName, Converter={StaticResource Localize}}" FontSize="10"
+                                                       TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                            <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8"
+                                        Visibility="{Binding HasGalleryItems, Converter={StaticResource BoolToVisibility}}">
+                                <Button loc:Loc.Content="Open folder" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding OpenGalleryFolderCommand}" AutomationProperties.AutomationId="AiGalleryOpenFolder" />
+                                <Button loc:Loc.Content="Copy image" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding CopyGalleryImageCommand}" AutomationProperties.AutomationId="AiGalleryCopy" />
+                                <Button loc:Loc.Content="Send to Upscaler" Style="{StaticResource SecondaryButtonStyle}"
+                                        Command="{Binding SendToUpscalerCommand}" AutomationProperties.AutomationId="AiGallerySendToUpscaler" />
+                            </StackPanel>
+                        </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Grid>
+
+            <!-- Footer -->
+            <Border Grid.Row="2" Style="{StaticResource SectionCardStyle}" Padding="16,12"
+                    Visibility="{Binding IsRuntimeAvailable, Converter={StaticResource BoolToVisibility}}">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SummaryText, Converter={StaticResource Localize}}" FontSize="13" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding JobStatusText, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding JobStatusText, Converter={StaticResource StringToVisibility}}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <ProgressRing IsActive="{Binding IsGenerating}" Width="16" Height="16"
+                                      Visibility="{Binding IsGenerating, Converter={StaticResource BoolToVisibility}}" />
+                        <Button Style="{StaticResource PrimaryButtonStyle}" Command="{Binding GenerateCommand}"
+                                IsEnabled="{Binding CanGenerate}" AutomationProperties.AutomationId="AiGenerateButton">
+                            <TextBlock Text="{Binding GenerateButtonText}" FontWeight="SemiBold" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Hugging Face browser (Wave 3G control; shown over the workspace) -->
+        <controls:HfBrowserView x:Name="BrowserHost" Visibility="Collapsed"
+                                Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" />
+    </Grid>
+</Page>

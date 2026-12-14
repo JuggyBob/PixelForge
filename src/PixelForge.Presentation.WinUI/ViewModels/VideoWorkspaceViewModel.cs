@@ -52,7 +52,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
 
     public override OperationKind Operation => OperationKind.VideoConvert;
     public override string CategoryTitle => LocalizationService.T("Video");
-    public override string CategorySubtitle => "Remux or transcode video and audio streams with verification.";
+    public override string CategorySubtitle => LocalizationService.T("Remux or transcode video and audio streams with verification.");
     public override string CategoryGlyph => "\uE714";
 
     public IReadOnlyList<Option<VideoRateControlMode>> RateControlOptions { get; } =
@@ -174,16 +174,16 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
     public bool ShowSubtitles => SelectedFormat?.Id is not ("avi" or "gif");
     public bool ShowChapters => SelectedFormat?.Id is not ("avi" or "gif");
     public bool ShowContainerNotice => IsVideoCopy;
-    public string QualityLabel => SelectedVideoEncoder?.QualityLabel ?? "Quality";
+    public string QualityLabel => SelectedVideoEncoder?.QualityLabel ?? LocalizationService.T("Quality");
     public double QualityMinimum => SelectedVideoEncoder?.QualityMin ?? 0;
     public double QualityMaximum => SelectedVideoEncoder?.QualityMax ?? 63;
-    public string EncoderHint => SelectedVideoEncoder?.Notes ?? SelectedVideoEncoder?.DisplayName ?? "Choose an encoder";
-    public string AudioEncoderHint => SelectedAudioEncoder?.Notes ?? SelectedAudioEncoder?.DisplayName ?? "Choose an audio encoder";
+    public string EncoderHint => SelectedVideoEncoder?.Notes ?? SelectedVideoEncoder?.DisplayName ?? LocalizationService.T("Choose an encoder");
+    public string AudioEncoderHint => SelectedAudioEncoder?.Notes ?? SelectedAudioEncoder?.DisplayName ?? LocalizationService.T("Choose an audio encoder");
     public string ModeTitle => LocalizationService.T(
         IsVideoCopy && (IsAudioCopy || IsAudioNone) ? "Remux — no re-encode" : "Transcode");
     public string ModeDescription => IsVideoCopy
-        ? "The video stream is copied without quality loss. Container compatibility is verified before processing."
-        : "The video stream is re-encoded with the selected encoder. Quality settings use the encoder's native parameter.";
+        ? LocalizationService.T("The video stream is copied without quality loss. Container compatibility is verified before processing.")
+        : LocalizationService.T("The video stream is re-encoded with the selected encoder. Quality settings use the encoder's native parameter.");
 
     protected override void OnFormatChanged()
     {
@@ -200,6 +200,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
         SelectedVideoCodec = VideoCodecs.FirstOrDefault(c => string.Equals(c.Id, preferredVideo, StringComparison.OrdinalIgnoreCase))
                              ?? VideoCodecs.FirstOrDefault(c => !c.IsCopy && string.Equals(c.Id, CompatibilityMatrix.GetDefaultVideoCodec(containerId), StringComparison.OrdinalIgnoreCase))
                              ?? VideoCodecs.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedVideoCodec));
 
         var previousAudio = SelectedAudioCodec?.Id;
         var audioCodecs = new List<VideoAudioCodecItem>();
@@ -220,6 +221,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
         SelectedAudioCodec = AudioCodecs.FirstOrDefault(c => string.Equals(c.Id, preferredAudio, StringComparison.OrdinalIgnoreCase))
                              ?? AudioCodecs.FirstOrDefault(c => !c.IsCopy && !c.IsNone && string.Equals(c.Id, CompatibilityMatrix.GetDefaultAudioCodec(containerId), StringComparison.OrdinalIgnoreCase))
                              ?? AudioCodecs.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedAudioCodec));
         _updating = false;
         LoadVideoEncoders();
         LoadAudioEncoders();
@@ -235,6 +237,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
         var preferred = SelectedVideoEncoder?.Id;
         SelectedVideoEncoder = VideoEncoders.FirstOrDefault(e => string.Equals(e.Id, preferred, StringComparison.OrdinalIgnoreCase))
                                ?? VideoEncoders.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedVideoEncoder));
         _updating = false;
         UpdateEncoderPresets();
         RefreshTraits();
@@ -249,6 +252,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
         var preferred = SelectedAudioEncoder?.Id;
         SelectedAudioEncoder = AudioEncoders.FirstOrDefault(e => string.Equals(e.Id, preferred, StringComparison.OrdinalIgnoreCase))
                                ?? AudioEncoders.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedAudioEncoder));
         _updating = false;
         RefreshTraits();
         RaiseChanged();
@@ -264,6 +268,7 @@ public sealed partial class VideoWorkspaceViewModel : WorkspaceViewModel
             ? SelectedEncoderPreset
             : SelectedVideoEncoder?.DefaultPreset ?? presets.FirstOrDefault() ?? "";
         SelectedEncoderPreset = desired;
+        OnPropertyChanged(nameof(SelectedEncoderPreset));
         _updating = false;
 
         if (SelectedVideoEncoder is { } encoder)

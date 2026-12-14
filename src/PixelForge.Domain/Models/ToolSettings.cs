@@ -89,7 +89,7 @@ public sealed class AudioToolSettings : OperationSettings
     public override OperationSettings Clone()
     {
         var clone = (AudioToolSettings)MemberwiseClone();
-        clone.MergeInputPaths = [.. MergeInputPaths];
+        clone.MergeInputPaths = MergeInputPaths is null ? [] : [.. MergeInputPaths];
         return clone;
     }
 }
@@ -144,7 +144,8 @@ public sealed class ImageToolSettings : OperationSettings
     public DateTimeOffset? MetaDateTaken { get; set; }
     public bool RemoveAllMetadata { get; set; }
 
-    // AI background removal
+    // AI background removal. Only the bundled segmentation model ("u2netp") is
+    // supported; any other value is ignored, with a warning, by ImageToolsEngine.
     public string BackgroundModelId { get; set; } = "u2netp";
     public ExecutionProviderKind ExecutionProvider { get; set; } = ExecutionProviderKind.Auto;
     public string BackgroundColor { get; set; } = "transparent";
@@ -212,7 +213,7 @@ public sealed class VideoToolSettings : OperationSettings
     public override OperationSettings Clone()
     {
         var clone = (VideoToolSettings)MemberwiseClone();
-        clone.MergeInputPaths = [.. MergeInputPaths];
+        clone.MergeInputPaths = MergeInputPaths is null ? [] : [.. MergeInputPaths];
         return clone;
     }
 }

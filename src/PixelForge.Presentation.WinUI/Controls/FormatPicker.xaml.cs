@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -27,8 +28,12 @@ public sealed partial class FormatPicker : UserControl
         UpdateDisplay();
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e) =>
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
         LocalizationService.LanguageChanged -= OnLanguageChanged;
+        if (ItemsSource is INotifyCollectionChanged collection)
+            collection.CollectionChanged -= OnItemsSourceCollectionChanged;
+    }
 
     private void OnLanguageChanged(object? sender, EventArgs e) =>
         DispatcherQueue.TryEnqueue(UpdateDisplay);
@@ -64,8 +69,24 @@ public sealed partial class FormatPicker : UserControl
 
     private static void OnItemsSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is FormatPicker picker) picker.RefreshFilter();
+        if (d is FormatPicker picker) picker.OnItemsSourceReplaced(e);
     }
+
+    private void OnItemsSourceReplaced(DependencyPropertyChangedEventArgs e)
+    {
+        // The VM replaces Formats via Clear()+re-add (LoadFormats), which does
+        // not change this DP value, so RefreshFilter alone would keep showing
+        // stale format instances in the flyout while UpdateDisplay showed the
+        // new selection. Track the collection itself and rebuild the filter.
+        if (e.OldValue is INotifyCollectionChanged oldCollection)
+            oldCollection.CollectionChanged -= OnItemsSourceCollectionChanged;
+        if (ItemsSource is INotifyCollectionChanged newCollection)
+            newCollection.CollectionChanged += OnItemsSourceCollectionChanged;
+        RefreshFilter();
+    }
+
+    private void OnItemsSourceCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        => RefreshFilter();
 
     private static void OnSelectedItemChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {

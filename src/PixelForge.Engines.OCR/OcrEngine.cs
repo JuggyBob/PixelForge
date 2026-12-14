@@ -1,7 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using System.IO.Compression;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using ImageMagick;
 using Microsoft.Extensions.Logging;
@@ -10,6 +11,8 @@ using PixelForge.Domain.Capabilities;
 using PixelForge.Domain.Interfaces;
 using PixelForge.Domain.Models;
 using PixelForge.Engines.Documents;
+
+[assembly: InternalsVisibleTo("PixelForge.Tests.Integration")]
 
 namespace PixelForge.Engines.OCR;
 
@@ -22,10 +25,18 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
     private readonly ILlamaCppRuntimeManager _llamaRuntime;
     private readonly ILogger<OcrEngine> _logger;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
-    private PpOcrV6Runner? _runner;
-    private readonly List<PpOcrV6Runner> _retiredRunners = [];
-    private string? _runnerKey;
-    private bool _disposed;
+    private RunnerHolder? _currentRunner;
+    // Bounded retired cache: keep at most the most recently retired runner
+    // warm (for A -> B -> A switches). Each runner owns two ONNX sessions
+    // (~140 MB for Medium), so older retired holders are dropped from
+    // tracking and dispose their sessions when in-flight work drains.
+    private const int MaxRetiredRunners = 1;
+    private readonly List<RunnerHolder> _retiredRunners = [];
+    // OCR-05: 0 = running, 1 = disposed. Accessed via Volatile/Interlocked
+    // because Dispose() can race in-flight recognitions on other threads.
+    private int _disposed;
+
+    private bool IsEngineDisposed => Volatile.Read(ref _disposed) != 0;
 
     public OcrEngine(IOcrModelManager models, DocumentEngine documents,
         IAppPaths paths, ILlamaCppOcrService llama, ILlamaCppRuntimeManager llamaRuntime,
@@ -41,7 +52,7 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
 
     public string Id => EngineIds.Ocr;
     public string DisplayName => "OCR engine";
-    public MediaCategory[] Categories => [MediaCategory.Image];
+    public IReadOnlyList<MediaCategory> Categories => [MediaCategory.Image];
 
     public async Task<EngineCapability> ProbeAsync(CancellationToken cancellationToken = default)
     {
@@ -117,10 +128,19 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
 
             try
             {
-                using var image = new MagickImage(path);
-                if (image.Width < 8 || image.Height < 8)
+                // Header-only check (ping): avoid fully decoding large page
+                // images just to validate them, and reject oversize pages
+                // before OCR allocates for them (limits mirror PpOcrV6Runner).
+                var info = new MagickImageInfo(path);
+                var width = info.Width;
+                var height = info.Height;
+                if (width < 8 || height < 8)
                     issues.Add(ValidationIssue.Error($"ocr.page.{i}",
                         $"Page {i + 1} is too small to recognize: {Path.GetFileName(path)}"));
+                else if (width > PpOcrV6Runner.MaxImageDimension || height > PpOcrV6Runner.MaxImageDimension ||
+                         (long)width * height > PpOcrV6Runner.MaxImagePixels)
+                    issues.Add(ValidationIssue.Error($"ocr.page.{i}",
+                        $"Page {i + 1} is too large for OCR ({width}x{height}): {Path.GetFileName(path)}"));
             }
             catch (Exception ex)
             {
@@ -184,11 +204,13 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         Directory.CreateDirectory(workDir);
         var markdownPath = Path.Combine(workDir, "document.md");
         string? pdfTemp = null;
+        RunnerHolder? runnerHolder = null;
         try
         {
             progress.Report(ProcessingProgress.Percent(0.04, "Loading OCR model…"));
             var loadWatch = Stopwatch.StartNew();
-            var runner = await GetRunnerAsync(installed, settings.ExecutionProvider, cancellationToken);
+            runnerHolder = await GetRunnerHolderAsync(installed, settings.ExecutionProvider, cancellationToken);
+            var runner = runnerHolder.Runner;
             loadWatch.Stop();
             _logger.LogInformation("OCR {Model} loaded on {Provider} in {Elapsed:0.0} ms",
                 installed.Descriptor.Id, runner.ProviderDescription, loadWatch.Elapsed.TotalMilliseconds);
@@ -203,6 +225,7 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                              $"detector {runner.DetectorProvider}, recognizer {runner.RecognizerProvider}.");
 
             var pageResults = new List<OcrPageLines>();
+            var failedPages = new List<int>();
             for (var i = 0; i < pages.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -228,6 +251,8 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 }
                 catch (Exception ex)
                 {
+                    _logger.LogWarning(ex, "OCR page {Page} of {Total} failed recognition", i + 1, pages.Count);
+                    failedPages.Add(i + 1);
                     warnings.Add($"Page {i + 1} could not be read and was skipped: {ex.Message}");
                     pageResults.Add(new OcrPageLines(i + 1, 0, 0, []));
                 }
@@ -235,7 +260,22 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
 
             if (pageResults.All(p => p.Lines.Count == 0))
                 return ProcessingResult.Fail("No readable text was detected on any page.",
-                    "Try a clearer scan, a larger image, or a different OCR model tier.");
+                    failedPages.Count > 0
+                        ? $"Pages {string.Join(", ", failedPages)} failed to recognize. " +
+                          "Try a clearer scan, a larger image, or a different OCR model tier."
+                        : "Try a clearer scan, a larger image, or a different OCR model tier.");
+
+            // BUG-7: failed pages are exported as a (visible) blank page so
+            // page order/breaks are preserved, but the result is never a
+            // silent success: the partial failure is reported in Warnings
+            // (persisted on the job item) and in the verification
+            // summary/details below, while completed pages still export.
+            if (failedPages.Count > 0)
+                warnings.Add($"PARTIAL RESULT: {failedPages.Count} of {pages.Count} page" +
+                             $"{(pages.Count == 1 ? "" : "s")} failed recognition and " +
+                             $"{(failedPages.Count == 1 ? "is" : "are")} missing from the document " +
+                             $"(page{(failedPages.Count == 1 ? "" : "s")} {string.Join(", ", failedPages)}). " +
+                             "Re-run those pages or review the source images.");
 
             var lowConfidence = pageResults.SelectMany(p => p.Lines)
                 .Count(l => l.Confidence > 0 && l.Confidence < 0.55f);
@@ -259,7 +299,13 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 return ProcessingResult.Fail("The generated DOCX failed verification.", docxVerification.Details,
                     stopwatch.Elapsed);
 
-            var structuralWarning = VerifyDocxStructure(request.TempOutputPath, pageResults);
+            var (structuralError, structuralWarning) = VerifyDocxStructure(request.TempOutputPath, pageResults);
+            if (structuralError is not null)
+            {
+                _logger.LogError("OCR DOCX structural verification failed: {Error}", structuralError);
+                TryDelete(request.TempOutputPath);
+                return ProcessingResult.Fail("The generated DOCX failed structural verification.", structuralError, stopwatch.Elapsed);
+            }
             if (structuralWarning is not null) warnings.Add(structuralWarning);
             warnings.AddRange(docxResult.Warnings);
 
@@ -307,8 +353,17 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 EngineId = EngineIds.Documents
             };
             var summary = $"OCR · {runner.ProviderDescription} · {pageResults.Count} page{(pageResults.Count == 1 ? "" : "s")} · " +
-                          $"{pageResults.Sum(p => p.Lines.Count)} text lines";
-            var verification = VerificationResult.Ok(outputInfo, summary);
+                          $"{pageResults.Sum(p => p.Lines.Count)} text lines" +
+                          (failedPages.Count > 0
+                              ? $" · PARTIAL: page(s) {string.Join(", ", failedPages)} missing"
+                              : "");
+            var verification = VerificationResult.Ok(outputInfo, summary) with
+            {
+                Details = failedPages.Count > 0
+                    ? $"Failed pages: {string.Join(", ", failedPages)} of {pages.Count}. " +
+                      "The exported document contains only the successfully recognized pages."
+                    : null
+            };
             stopwatch.Stop();
             return ProcessingResult.Ok(request.TempOutputPath, outputInfo,
                 new FileInfo(request.TempOutputPath).Length, stopwatch.Elapsed, verification, warnings)
@@ -338,6 +393,7 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         }
         finally
         {
+            runnerHolder?.Release();
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
         }
     }
@@ -353,6 +409,7 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         if (installed is null)
             return new OcrReviewResult { Error = "The selected OCR model is not installed or failed validation." };
 
+        RunnerHolder? runnerHolder = null;
         try
         {
             if (installed.Descriptor.Backend == OcrBackendKind.LlamaCpp)
@@ -379,7 +436,8 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
             }
 
             var warnings = new List<string>();
-            var runner = await GetRunnerAsync(installed, settings.ExecutionProvider, cancellationToken);
+            runnerHolder = await GetRunnerHolderAsync(installed, settings.ExecutionProvider, cancellationToken);
+            var runner = runnerHolder.Runner;
             if (runner.ActualProvider == ExecutionProviderKind.Cpu &&
                 settings.ExecutionProvider == ExecutionProviderKind.DirectML)
                 warnings.Add("DirectML could not initialize PP-OCRv6; the preview ran on the CPU instead.");
@@ -388,20 +446,48 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                              $"detector {runner.DetectorProvider}, recognizer {runner.RecognizerProvider}.");
 
             var pageResults = new List<OcrPageLines>();
+            var failedPages = new List<int>();
             for (var i = 0; i < pages.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(ProcessingProgress.Percent(
                     0.05 + 0.9 * i / Math.Max(1, pages.Count),
                     $"Recognizing page {i + 1} of {pages.Count}…"));
-                var page = await Task.Run(
-                    () => runner.Recognize(pages[i], settings.Preprocess, cancellationToken),
-                    cancellationToken);
-                pageResults.Add(new OcrPageLines(i + 1, page.Width, page.Height, page.Lines));
+                try
+                {
+                    var page = await Task.Run(
+                        () => runner.Recognize(pages[i], settings.Preprocess, cancellationToken),
+                        cancellationToken);
+                    pageResults.Add(new OcrPageLines(i + 1, page.Width, page.Height, page.Lines));
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // Mirror ProcessAsync: one bad page must not lose the rest
+                    // of the review, and must never be silent (BUG-7).
+                    _logger.LogWarning(ex, "OCR review page {Page} of {Total} failed recognition", i + 1, pages.Count);
+                    failedPages.Add(i + 1);
+                    warnings.Add($"Page {i + 1} could not be recognized and was skipped: {ex.Message}");
+                    pageResults.Add(new OcrPageLines(i + 1, 0, 0, []));
+                }
             }
 
             if (pageResults.All(p => p.Lines.Count == 0))
-                return new OcrReviewResult { Error = "No readable text was detected on any page." };
+                return new OcrReviewResult
+                {
+                    Error = "No readable text was detected on any page.",
+                    ErrorDetails = failedPages.Count > 0
+                        ? $"Pages {string.Join(", ", failedPages)} failed to recognize."
+                        : null
+                };
+
+            if (failedPages.Count > 0)
+                warnings.Add($"PARTIAL RESULT: page{(failedPages.Count == 1 ? "" : "s")} " +
+                             $"{string.Join(", ", failedPages)} failed recognition and " +
+                             $"{(failedPages.Count == 1 ? "is" : "are")} missing from the review text.");
 
             var lowConfidence = pageResults.SelectMany(p => p.Lines)
                 .Count(l => l.Confidence > 0 && l.Confidence < 0.55f);
@@ -432,6 +518,10 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 ErrorDetails = ex.ToString()
             };
         }
+        finally
+        {
+            runnerHolder?.Release();
+        }
     }
 
     private async Task<ProcessingResult> ProcessReviewedAsync(ProcessingRequest request, OcrSettings settings,
@@ -439,6 +529,9 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
     {
         var stopwatch = Stopwatch.StartNew();
         var reviewedPath = settings.ReviewedMarkdownPath!;
+        var workDir = Path.Combine(_paths.TempDirectory, "ocr-reviewed", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workDir);
+        var sanitizedPath = Path.Combine(workDir, "reviewed.md");
         string? pdfTemp = null;
         try
         {
@@ -449,8 +542,21 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
             if (!string.IsNullOrWhiteSpace(settings.ReviewedProvider))
                 warnings.Add($"Reviewed text was produced by {settings.ReviewedProvider}.");
 
+            // Reviewed Markdown gets the same raw-block scrubbing as the
+            // llama.cpp path (LlamaCppOcrService.RemoveRawBlocks) so a
+            // reviewed file cannot inject raw OpenXML/HTML into the
+            // generated document through Pandoc.
+            var reviewedText = await File.ReadAllTextAsync(reviewedPath, cancellationToken);
+            var sanitized = RemoveRawBlocks(reviewedText, out var removedBlocks, out var unclosedFence);
+            if (removedBlocks > 0)
+                warnings.Add($"Removed {removedBlocks} raw-format block{(removedBlocks == 1 ? "" : "s")} " +
+                             "from the reviewed text before export.");
+            if (unclosedFence)
+                warnings.Add("The reviewed text contained an unclosed raw-format fence; text after it was removed before export.");
+            await File.WriteAllTextAsync(sanitizedPath, sanitized, new UTF8Encoding(false), cancellationToken);
+
             progress.Report(ProcessingProgress.Percent(0.6, "Using reviewed text…"));
-            var docxRequest = BuildDocumentRequest(request, reviewedPath, request.TempOutputPath, "docx", settings);
+            var docxRequest = BuildDocumentRequest(request, sanitizedPath, request.TempOutputPath, "docx", settings);
             var docxResult = await _documents.ProcessAsync(docxRequest, progress, cancellationToken);
             if (!docxResult.Success)
                 return ProcessingResult.Fail(docxResult.Error ?? "The DOCX could not be generated.", docxResult.ErrorDetails,
@@ -461,7 +567,13 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 return ProcessingResult.Fail("The generated DOCX failed verification.", docxVerification.Details,
                     stopwatch.Elapsed);
 
-            var structuralWarning = VerifyDocxStructure(request.TempOutputPath, settings.PagePaths.Count);
+            var (structuralError, structuralWarning) = VerifyDocxStructure(request.TempOutputPath, settings.PagePaths.Count);
+            if (structuralError is not null)
+            {
+                _logger.LogError("OCR DOCX structural verification failed: {Error}", structuralError);
+                TryDelete(request.TempOutputPath);
+                return ProcessingResult.Fail("The generated DOCX failed structural verification.", structuralError, stopwatch.Elapsed);
+            }
             if (structuralWarning is not null) warnings.Add(structuralWarning);
             warnings.AddRange(docxResult.Warnings);
 
@@ -534,6 +646,10 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
             TryDelete(pdfTemp);
             return ProcessingResult.Fail("Reviewed OCR document generation failed.", ex.ToString(), stopwatch.Elapsed);
         }
+        finally
+        {
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+        }
     }
 
     private async Task<ProcessingResult> ProcessLlamaCppAsync(ProcessingRequest request, OcrSettings settings,
@@ -575,7 +691,13 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
                 return ProcessingResult.Fail("The generated DOCX failed verification.", docxVerification.Details,
                     stopwatch.Elapsed);
 
-            var structuralWarning = VerifyDocxStructure(request.TempOutputPath, pages.Count);
+            var (structuralError, structuralWarning) = VerifyDocxStructure(request.TempOutputPath, pages.Count);
+            if (structuralError is not null)
+            {
+                _logger.LogError("OCR DOCX structural verification failed: {Error}", structuralError);
+                TryDelete(request.TempOutputPath);
+                return ProcessingResult.Fail("The generated DOCX failed structural verification.", structuralError, stopwatch.Elapsed);
+            }
             if (structuralWarning is not null) warnings.Add(structuralWarning);
             warnings.AddRange(docxResult.Warnings);
 
@@ -667,35 +789,111 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         if (!verification.IsValid) return verification;
         if (request.Operation == OperationKind.OcrDocument)
         {
-            using var zip = ZipFile.OpenRead(outputPath);
-            var document = zip.GetEntry("word/document.xml");
-            if (document is null) return VerificationResult.Fail("The DOCX is missing word/document.xml.");
-            using var stream = document.Open();
-            var text = XDocument.Load(stream).ToString();
-            if (text.Length < 200) return VerificationResult.Fail("The DOCX does not contain meaningful text.");
+            // DOC-03: malformed DOCX XML fails verification instead of
+            // escaping as an exception (or, historically, as a warning).
+            try
+            {
+                using var zip = ZipFile.OpenRead(outputPath);
+                var document = zip.GetEntry("word/document.xml");
+                if (document is null) return VerificationResult.Fail("The DOCX is missing word/document.xml.");
+                using var stream = document.Open();
+                var xml = XDocument.Load(stream);
+                // Check real text content (w:t runs), not serialized markup length:
+                // a document.xml skeleton alone runs to hundreds of characters, so
+                // the previous length check passed empty documents. An actually
+                // empty text run still fails here; short real documents pass.
+                var textLength = xml.Descendants()
+                    .Where(n => n.Name.LocalName == "t")
+                    .Sum(n => n.Value.Trim().Length);
+                if (textLength == 0) return VerificationResult.Fail("The DOCX does not contain meaningful text.");
+            }
+            catch (Exception ex)
+            {
+                return VerificationResult.Fail("The DOCX could not be inspected.", details: ex.Message);
+            }
         }
 
         return verification;
     }
 
-    private async Task<PpOcrV6Runner> GetRunnerAsync(InstalledOcrModel model, ExecutionProviderKind provider,
+    // Returns a refcounted holder; callers MUST Release() when done (in a
+    // finally). Retired holders dispose their ONNX sessions only when the
+    // last in-flight recognition releases them, and the retired cache is
+    // bounded to MaxRetiredRunners entries.
+    private async Task<RunnerHolder> GetRunnerHolderAsync(InstalledOcrModel model, ExecutionProviderKind provider,
         CancellationToken cancellationToken)
     {
+        // OCR-05: a disposed engine hands out no holders. Checked before
+        // the gate (fail fast on the caller's thread) and again under it
+        // (Dispose may complete while this call waits).
+        ObjectDisposedException.ThrowIf(IsEngineDisposed, this);
         await _sessionGate.WaitAsync(cancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(IsEngineDisposed, this);
             var key = $"{model.Descriptor.Id}|{provider}";
-            if (_runner is not null && string.Equals(_runnerKey, key, StringComparison.Ordinal))
-                return _runner;
-            if (_runner is not null)
+            RunnerHolder? reactivated = null;
+            var detached = new List<RunnerHolder>();
+            lock (_retiredRunners)
             {
-                _retiredRunners.Add(_runner);
-                _runner = null;
+                if (_currentRunner is not null && !_currentRunner.IsRetired && !_currentRunner.IsDisposed &&
+                    string.Equals(_currentRunner.Key, key, StringComparison.Ordinal))
+                {
+                    _currentRunner.Acquire();
+                    return _currentRunner;
+                }
+
+                _retiredRunners.RemoveAll(h => h.IsDisposed);
+                var retiredIndex = _retiredRunners.FindIndex(h =>
+                    string.Equals(h.Key, key, StringComparison.Ordinal));
+                if (retiredIndex >= 0)
+                {
+                    reactivated = _retiredRunners[retiredIndex];
+                    _retiredRunners.RemoveAt(retiredIndex);
+                }
+
+                if (_currentRunner is not null)
+                {
+                    detached.Add(_currentRunner);
+                    _retiredRunners.Insert(0, _currentRunner);
+                    _currentRunner = null;
+                    while (_retiredRunners.Count > MaxRetiredRunners)
+                    {
+                        var excess = _retiredRunners[^1];
+                        _retiredRunners.RemoveAt(_retiredRunners.Count - 1);
+                        detached.Add(excess);
+                    }
+                }
             }
-            _runner = new PpOcrV6Runner(model.DetectorPath, model.RecognizerPath, model.DictionaryPath, provider);
-            _runnerKey = key;
-            _logger.LogInformation("Loaded OCR model {Model} on {Provider}", model.Descriptor.Id, _runner.ActualProvider);
-            return _runner;
+
+            // Retire outside the lock: Retire may dispose ONNX sessions.
+            // Detached holders dispose their sessions on last Release if
+            // recognition work is still in flight (see RunnerHolder).
+            foreach (var detachedHolder in detached) detachedHolder.Retire();
+
+            if (reactivated is not null && reactivated.TryReactivate())
+            {
+                reactivated.Acquire();
+                lock (_retiredRunners) _currentRunner = reactivated;
+                return reactivated;
+            }
+
+            var runner = new PpOcrV6Runner(model.DetectorPath, model.RecognizerPath, model.DictionaryPath, provider);
+            var holder = new RunnerHolder(key, runner);
+            holder.Acquire();
+            if (IsEngineDisposed)
+            {
+                // Dispose raced the load: retire instead of handing out a
+                // live holder from a dead engine (sessions dispose when
+                // the reference we just took is released by Retire path).
+                holder.Retire();
+                holder.Release();
+                throw new ObjectDisposedException(nameof(OcrEngine));
+            }
+
+            lock (_retiredRunners) _currentRunner = holder;
+            _logger.LogInformation("Loaded OCR model {Model} on {Provider}", model.Descriptor.Id, runner.ActualProvider);
+            return holder;
         }
         finally
         {
@@ -725,33 +923,110 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         };
     }
 
-    private static string? VerifyDocxStructure(string path, IReadOnlyList<OcrPageLines> pages) =>
+    // DOC-03: structural XML failures (missing part, malformed XML, no
+    // text) are ERRORS that fail the job; only the missing-page-breaks
+    // observation remains a warning because the text itself is intact.
+    private static (string? Error, string? Warning) VerifyDocxStructure(string path, IReadOnlyList<OcrPageLines> pages) =>
         VerifyDocxStructure(path, pages.Count);
 
-    private static string? VerifyDocxStructure(string path, int pageCount)
+    private static (string? Error, string? Warning) VerifyDocxStructure(string path, int pageCount)
     {
         try
         {
             using var zip = ZipFile.OpenRead(path);
             var entry = zip.GetEntry("word/document.xml");
-            if (entry is null) return "The generated DOCX has no word/document.xml part.";
+            if (entry is null) return ("The generated DOCX has no word/document.xml part.", null);
             using var stream = entry.Open();
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            var xml = reader.ReadToEnd();
-            if (xml.Length < 200) return "The generated DOCX contains almost no text.";
+            var xml = XDocument.Load(stream);
+            var textLength = xml.Descendants()
+                .Where(n => n.Name.LocalName == "t")
+                .Sum(n => n.Value.Trim().Length);
+            if (textLength == 0) return ("The generated DOCX contains almost no text.", null);
             if (pageCount > 1)
             {
-                var breaks = Regex.Matches(xml, "<w:br[^>]*w:type=\"page\"", RegexOptions.IgnoreCase).Count;
+                var breaks = xml.Descendants().Count(n => n.Name.LocalName == "br" &&
+                    n.Attributes().Any(a => a.Name.LocalName == "type" &&
+                                             string.Equals(a.Value, "page", StringComparison.OrdinalIgnoreCase)));
                 if (breaks < pageCount - 1)
-                    return $"The DOCX contains {breaks} page break(s) for {pageCount} pages; text order is still preserved.";
+                    return (null, $"The DOCX contains {breaks} page break(s) for {pageCount} pages; text order is still preserved.");
             }
 
-            return null;
+            return (null, null);
         }
         catch (Exception ex)
         {
-            return "The DOCX package could not be inspected: " + ex.Message;
+            return ("The DOCX package could not be inspected: " + ex.Message, null);
         }
+    }
+
+    // Drops fenced raw-format blocks (```{=...} / ~~~{=...}). Mirror of
+    // LlamaCppOcrService.RemoveRawBlocks (PixelForge.Application — not
+    // referenced by this assembly); keep the two implementations in sync.
+    // PixelForge adds its own page-break fences after sanitisation in the
+    // PP-OCR path; model/user-provided raw OpenXML could otherwise inject
+    // arbitrary document parts through Pandoc.
+    private static string RemoveRawBlocks(string value, out int removedBlocks, out bool unclosedFence)
+    {
+        removedBlocks = 0;
+        unclosedFence = false;
+        if (value.IndexOf("{=", StringComparison.Ordinal) < 0) return value;
+        var kept = new List<string>();
+        var inRaw = false;
+        var fenceChar = '\0';
+        var fenceLength = 0;
+        foreach (var line in value.Replace("\r\n", "\n").Split('\n'))
+        {
+            var trimmed = line.TrimStart();
+            if (!inRaw)
+            {
+                if (TryReadFence(trimmed, out var ch, out var length, out var info) &&
+                    info.StartsWith("{=", StringComparison.Ordinal))
+                {
+                    inRaw = true;
+                    fenceChar = ch;
+                    fenceLength = length;
+                    removedBlocks++;
+                    continue;
+                }
+
+                kept.Add(line);
+                continue;
+            }
+
+            if (TryReadFence(trimmed, out var closeChar, out var closeLength, out _) &&
+                closeChar == fenceChar && closeLength >= fenceLength)
+            {
+                inRaw = false;
+            }
+        }
+
+        // OCR-04: still inside a raw fence at EOF means the tail was
+        // dropped with the block; surface it instead of dropping silently.
+        unclosedFence = inRaw;
+        var joined = string.Join("\n", kept);
+        // OCR-02: inline raw spans (a backtick code span immediately
+        // followed by a raw-format attribute such as {=openxml}) survive
+        // fence-only stripping; remove each such span so model text
+        // cannot inject raw OpenXML into generated DOCX output.
+        var inlineRaw = new Regex("\\x60[^\\x60\\n]*\\x60\\{=[^}]*\\}");
+        removedBlocks += inlineRaw.Matches(joined).Count;
+        joined = inlineRaw.Replace(joined, "");
+        return joined.Trim();
+    }
+
+    private static bool TryReadFence(string line, out char fence, out int length, out string info)
+    {
+        fence = '\0';
+        length = 0;
+        info = "";
+        if (line.Length < 3 || (line[0] != '`' && line[0] != '~')) return false;
+        fence = line[0];
+        var index = 0;
+        while (index < line.Length && line[index] == fence) index++;
+        if (index < 3) return false;
+        length = index;
+        info = line[index..].TrimStart();
+        return true;
     }
 
     private static void TryDelete(string? path)
@@ -760,13 +1035,120 @@ public sealed class OcrEngine : IProcessingEngine, IOcrReviewService, IDisposabl
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
+
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _runner?.Dispose();
-        foreach (var retired in _retiredRunners) retired.Dispose();
-        _retiredRunners.Clear();
-        _sessionGate.Dispose();
+        // OCR-05: disposal is retire, never teardown-under-use. Holders
+        // are retired (sessions dispose at refcount 0 when in-flight
+        // recognitions release), new holder requests fail fast via the
+        // Volatile check in GetRunnerHolderAsync, and the gate is NOT
+        // disposed here because a waiter may still be queued on it (the
+        // semaphore is reclaimed with the engine; previously disposing
+        // it raced queued WaitAsync calls). Interlocked guard makes
+        // double-Dispose safe.
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var current = _currentRunner;
+        _currentRunner = null;
+        RunnerHolder[] retired;
+        lock (_retiredRunners)
+        {
+            retired = _retiredRunners.ToArray();
+            _retiredRunners.Clear();
+        }
+
+        current?.Retire();
+        foreach (var holder in retired) holder.Retire();
+    }
+}
+
+// Refcounted wrapper around a PpOcrV6Runner's ONNX sessions (mirrors the
+// SessionHolder pattern in Engines.Upscaling, implemented locally because
+// OCR is a separate assembly). A retired holder disposes its sessions only
+// when the last in-flight recognition releases it, so model switches - and
+// engine Dispose (OCR-05) - never tear down sessions still in use, and
+// retired sessions no longer accumulate until app shutdown. There is
+// deliberately no Dispose() on the holder: disposal happens exactly once,
+// from Retire/Release when the reference count reaches zero.
+internal sealed class RunnerHolder
+{
+    private readonly object _sync = new();
+    private int _references;
+    private bool _retired;
+    private bool _disposed;
+
+    public RunnerHolder(string key, PpOcrV6Runner runner)
+    {
+        Key = key;
+        Runner = runner;
+    }
+
+    public string Key { get; }
+    public PpOcrV6Runner Runner { get; }
+
+    public bool IsDisposed
+    {
+        get { lock (_sync) return _disposed; }
+    }
+
+    public bool IsRetired
+    {
+        get { lock (_sync) return _retired; }
+    }
+
+    public void Acquire()
+    {
+        lock (_sync)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(RunnerHolder));
+            _references++;
+        }
+    }
+
+    public void Release()
+    {
+        PpOcrV6Runner? toDispose = null;
+        lock (_sync)
+        {
+            // OCR-05 underflow guard: releasing more than was acquired is
+            // a caller bug; clamp at zero instead of corrupting the count
+            // (a negative count would never reach the dispose check).
+            if (_references == 0) return;
+            _references--;
+            if (_retired && _references == 0 && !_disposed)
+            {
+                _disposed = true;
+                toDispose = Runner;
+            }
+        }
+
+        toDispose?.Dispose();
+    }
+
+    public void Retire()
+    {
+        PpOcrV6Runner? toDispose = null;
+        lock (_sync)
+        {
+            _retired = true;
+            if (_references == 0 && !_disposed)
+            {
+                _disposed = true;
+                toDispose = Runner;
+            }
+        }
+
+        toDispose?.Dispose();
+    }
+
+    // Lock-guarded so a concurrent Release() cannot dispose the runner
+    // between the caller's disposed check and reactivation.
+    public bool TryReactivate()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return false;
+            _retired = false;
+            return true;
+        }
     }
 }

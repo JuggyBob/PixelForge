@@ -9,7 +9,9 @@ namespace PixelForge.Infrastructure.Persistence;
 
 public sealed class HistoryRepository : IHistoryRepository
 {
-    private const int CurrentSchemaVersion = 2;
+    // v3 (from v2): CreatedAt values rewritten to UTC-normalized round-trip text
+    // (one-time migration in Initialize) + IX_History_JobId_ItemId index for import.
+    private const int CurrentSchemaVersion = 3;
     private const int MaxImportEntries = 100_000;
 
     private readonly SqliteDatabase _database;
@@ -23,19 +25,43 @@ public sealed class HistoryRepository : IHistoryRepository
         _logger = logger;
     }
 
-    public Task InitializeAsync(CancellationToken cancellationToken = default)
+    public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         Task task;
         lock (_initializationLock)
         {
+            // Single-flight: concurrent callers share the in-flight initialization task.
             task = _initializationTask ??= InitializeCoreAsync();
         }
-        return task.WaitAsync(cancellationToken);
+
+        try
+        {
+            await task.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            // B3: never cache a faulted/cancelled initialization task for the process
+            // lifetime. Clear it (only if it is still the cached one) so the next call
+            // retries, then surface the original exception to this caller. Cancelling
+            // this caller's WaitAsync does not fault the underlying task, so a caller-
+            // token cancellation alone does not clear the cache.
+            if (task.IsFaulted || task.IsCanceled)
+            {
+                lock (_initializationLock)
+                {
+                    if (ReferenceEquals(_initializationTask, task))
+                        _initializationTask = null;
+                }
+            }
+
+            throw;
+        }
     }
 
     private async Task InitializeCoreAsync()
     {
         await _database.InitializeAsync(CancellationToken.None);
+        var normalizedCreatedAtRows = 0;
         await _database.WriteAsync(async (connection, transaction) =>
         {
             await using var command = connection.CreateCommand();
@@ -95,6 +121,21 @@ public sealed class HistoryRepository : IHistoryRepository
                      })
                 await EnsureColumnAsync(connection, transaction, name, definition, CancellationToken.None);
 
+            // INFRA-18: one identity rule for (JobId, ItemId): keep the
+            // earliest row, drop later duplicates (AddAsync previously
+            // inserted unconditionally while Import deduped), then enforce
+            // it with a unique index so racing writers cannot re-duplicate.
+            await using (var dedupe = connection.CreateCommand())
+            {
+                dedupe.Transaction = transaction;
+                dedupe.CommandText = """
+                    DELETE FROM History
+                    WHERE Id NOT IN (SELECT MIN(Id) FROM History GROUP BY JobId, ItemId);
+                    DROP INDEX IF EXISTS IX_History_JobId_ItemId;
+                    """;
+                await dedupe.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+
             await using var indexes = connection.CreateCommand();
             indexes.Transaction = transaction;
             indexes.CommandText = """
@@ -104,10 +145,73 @@ public sealed class HistoryRepository : IHistoryRepository
                 CREATE INDEX IF NOT EXISTS IX_History_Status ON History(Status);
                 CREATE INDEX IF NOT EXISTS IX_History_FormatId ON History(FormatId);
                 CREATE INDEX IF NOT EXISTS IX_History_ModelId ON History(ModelId);
-                PRAGMA user_version = 2;
+                CREATE UNIQUE INDEX IF NOT EXISTS UX_History_JobId_ItemId ON History(JobId, ItemId);
                 """;
             await indexes.ExecuteNonQueryAsync(CancellationToken.None);
+
+            // B5 migration (schema v2 -> v3), additive and one-time, inside this same
+            // transaction: rewrite stored CreatedAt text to UTC-normalized round-trip
+            // form so lexical TEXT ordering/comparison in SQL becomes chronological.
+            // Existing rows parse with their original offset (DateTimeOffset.TryParse
+            // handles both offset-bearing and UTC forms); unparseable rows are left
+            // untouched. Gated on user_version so it runs once; a downgrade to older
+            // code (which resets user_version to 2) simply re-runs it as a no-op for
+            // already-UTC rows. A failure rolls back the whole initialization.
+            var userVersion = 0;
+            await using (var versionCommand = connection.CreateCommand())
+            {
+                versionCommand.Transaction = transaction;
+                versionCommand.CommandText = "PRAGMA user_version;";
+                userVersion = Convert.ToInt32(
+                    await versionCommand.ExecuteScalarAsync(CancellationToken.None), CultureInfo.InvariantCulture);
+            }
+
+            if (userVersion < CurrentSchemaVersion)
+            {
+                var rewrites = new List<(long Id, string CreatedAt)>();
+                await using (var read = connection.CreateCommand())
+                {
+                    read.Transaction = transaction;
+                    read.CommandText = "SELECT Id, CreatedAt FROM History;";
+                    await using var reader = await read.ExecuteReaderAsync(CancellationToken.None);
+                    while (await reader.ReadAsync(CancellationToken.None))
+                    {
+                        var id = reader.GetInt64(0);
+                        var stored = reader.IsDBNull(1) ? null : reader.GetString(1);
+                        if (stored is not null
+                            && DateTimeOffset.TryParse(stored, CultureInfo.InvariantCulture,
+                                DateTimeStyles.RoundtripKind, out var parsed))
+                        {
+                            var normalized = parsed.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+                            if (!string.Equals(normalized, stored, StringComparison.Ordinal))
+                                rewrites.Add((id, normalized));
+                        }
+                    }
+                }
+
+                foreach (var (id, normalized) in rewrites)
+                {
+                    await using var update = connection.CreateCommand();
+                    update.Transaction = transaction;
+                    update.CommandText = "UPDATE History SET CreatedAt = $created WHERE Id = $id;";
+                    update.Parameters.AddWithValue("$created", normalized);
+                    update.Parameters.AddWithValue("$id", id);
+                    await update.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+
+                normalizedCreatedAtRows = rewrites.Count;
+
+                await using var setVersion = connection.CreateCommand();
+                setVersion.Transaction = transaction;
+                // CurrentSchemaVersion is a compile-time int constant; safe to inline.
+                setVersion.CommandText = $"PRAGMA user_version = {CurrentSchemaVersion};";
+                await setVersion.ExecuteNonQueryAsync(CancellationToken.None);
+            }
         }, CancellationToken.None);
+        if (normalizedCreatedAtRows > 0)
+            _logger.LogInformation(
+                "History schema migration to {Schema} normalized {Count} CreatedAt values to UTC",
+                CurrentSchemaVersion, normalizedCreatedAtRows);
         _logger.LogInformation("History database initialized at schema {Schema}", CurrentSchemaVersion);
     }
 
@@ -116,10 +220,20 @@ public sealed class HistoryRepository : IHistoryRepository
         await InitializeAsync(cancellationToken);
         return await _database.WriteAsync(async (connection, transaction) =>
         {
-            await InsertAsync(connection, transaction, entry, cancellationToken);
+            // INFRA-18: upsert-ignore on (JobId, ItemId) - re-recording the
+            // same item (e.g. a retry attempt) returns the existing row id
+            // instead of duplicating, matching Import's identity rule.
+            var inserted = await InsertAsync(connection, transaction, entry, cancellationToken);
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = "SELECT last_insert_rowid();";
+            command.CommandText = inserted
+                ? "SELECT last_insert_rowid();"
+                : "SELECT Id FROM History WHERE JobId=$jobId AND ItemId=$itemId;";
+            if (!inserted)
+            {
+                command.Parameters.AddWithValue("$jobId", entry.JobId.ToString("D"));
+                command.Parameters.AddWithValue("$itemId", entry.ItemId.ToString("D"));
+            }
             var result = await command.ExecuteScalarAsync(cancellationToken);
             return Convert.ToInt64(result, CultureInfo.InvariantCulture);
         }, cancellationToken);
@@ -141,11 +255,11 @@ public sealed class HistoryRepository : IHistoryRepository
             if (!string.IsNullOrWhiteSpace(query.Search))
             {
                 conditions.Add("""
-                    (Title LIKE $search OR InputFileName LIKE $search OR OutputFileName LIKE $search OR
-                     InputPath LIKE $search OR Error LIKE $search OR ErrorDetails LIKE $search OR
-                     ModelId LIKE $search OR RequestedProvider LIKE $search OR ActualProvider LIKE $search)
+                    (Title LIKE $search ESCAPE '\' OR InputFileName LIKE $search ESCAPE '\' OR OutputFileName LIKE $search ESCAPE '\' OR
+                     InputPath LIKE $search ESCAPE '\' OR Error LIKE $search ESCAPE '\' OR ErrorDetails LIKE $search ESCAPE '\' OR
+                     ModelId LIKE $search ESCAPE '\' OR RequestedProvider LIKE $search ESCAPE '\' OR ActualProvider LIKE $search ESCAPE '\')
                     """);
-                command.Parameters.AddWithValue("$search", $"%{query.Search.Trim()}%");
+                command.Parameters.AddWithValue("$search", $"%{EscapeLike(query.Search.Trim())}%");
             }
 
             if (query.Operation is not null)
@@ -168,26 +282,26 @@ public sealed class HistoryRepository : IHistoryRepository
 
             if (!string.IsNullOrWhiteSpace(query.ModelId))
             {
-                conditions.Add("ModelId LIKE $modelId");
-                command.Parameters.AddWithValue("$modelId", $"%{query.ModelId.Trim()}%");
+                conditions.Add("ModelId LIKE $modelId ESCAPE '\'");
+                command.Parameters.AddWithValue("$modelId", $"%{EscapeLike(query.ModelId.Trim())}%");
             }
 
             if (!string.IsNullOrWhiteSpace(query.Provider))
             {
-                conditions.Add("(RequestedProvider LIKE $provider OR ActualProvider LIKE $provider)");
-                command.Parameters.AddWithValue("$provider", $"%{query.Provider.Trim()}%");
+                conditions.Add("(RequestedProvider LIKE $provider ESCAPE '\' OR ActualProvider LIKE $provider ESCAPE '\')");
+                command.Parameters.AddWithValue("$provider", $"%{EscapeLike(query.Provider.Trim())}%");
             }
 
             if (query.From is not null)
             {
                 conditions.Add("CreatedAt >= $from");
-                command.Parameters.AddWithValue("$from", query.From.Value.ToString("O", CultureInfo.InvariantCulture));
+                command.Parameters.AddWithValue("$from", query.From.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
             }
 
             if (query.To is not null)
             {
                 conditions.Add("CreatedAt <= $to");
-                command.Parameters.AddWithValue("$to", query.To.Value.ToString("O", CultureInfo.InvariantCulture));
+                command.Parameters.AddWithValue("$to", query.To.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
             }
 
             var where = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : "";
@@ -196,7 +310,19 @@ public sealed class HistoryRepository : IHistoryRepository
             var entries = new List<HistoryEntry>();
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                entries.Add(ReadEntry(reader));
+            {
+                // INFRA-18: per-row isolation - one corrupt row (bad Guid,
+                // unexpected type) is logged and skipped, never failing
+                // the whole query/export; the row stays in the database.
+                try
+                {
+                    entries.Add(ReadEntry(reader));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Skipping unreadable history row; database row preserved");
+                }
+            }
             return (IReadOnlyList<HistoryEntry>)entries;
         }, cancellationToken);
     }
@@ -234,6 +360,33 @@ public sealed class HistoryRepository : IHistoryRepository
 
         return await _database.WriteAsync(async (connection, transaction) =>
         {
+            // B7: load existing (JobId, ItemId) keys once for the whole import
+            // instead of an unindexed COUNT(*) per row (O(n^2) at 100k rows).
+            // Keys inserted below are added to the set, so duplicates within the
+            // import file itself are also skipped, as before. The additive
+            // IX_History_JobId_ItemId index created in Initialize additionally
+            // bounds any other (JobId, ItemId) lookups.
+            var existingKeys = new HashSet<(string JobId, string ItemId)>();
+            await using (var loadKeys = connection.CreateCommand())
+            {
+                loadKeys.Transaction = transaction;
+                loadKeys.CommandText = "SELECT JobId, ItemId FROM History;";
+                await using var reader = await loadKeys.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    try
+                    {
+                        if (!reader.IsDBNull(0) && !reader.IsDBNull(1))
+                            existingKeys.Add((reader.GetString(0), reader.GetString(1)));
+                    }
+                    catch (Exception ex)
+                    {
+                        // INFRA-18: one malformed key row must not abort the import.
+                        _logger.LogWarning(ex, "Skipping unreadable history key row during import");
+                    }
+                }
+            }
+
             var imported = 0;
             var skipped = 0;
             var invalid = 0;
@@ -248,7 +401,8 @@ public sealed class HistoryRepository : IHistoryRepository
                     continue;
                 }
 
-                if (await ExistsAsync(connection, transaction, entry.JobId, entry.ItemId, cancellationToken))
+                var key = (entry.JobId.ToString("D"), entry.ItemId.ToString("D"));
+                if (!existingKeys.Add(key))
                 {
                     skipped++;
                     continue;
@@ -270,18 +424,29 @@ public sealed class HistoryRepository : IHistoryRepository
 
     public async Task<HistoryEntry?> GetAsync(long id, CancellationToken cancellationToken = default)
     {
+        await InitializeAsync(cancellationToken);
         return await _database.ReadAsync(async connection =>
         {
             await using var command = connection.CreateCommand();
             command.CommandText = "SELECT * FROM History WHERE Id=$id";
             command.Parameters.AddWithValue("$id", id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            return await reader.ReadAsync(cancellationToken) ? ReadEntry(reader) : null;
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            try
+            {
+                return ReadEntry(reader);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "History row {HistoryId} could not be read; treating as missing", id);
+                return null;
+            }
         }, cancellationToken);
     }
 
     public async Task ClearAsync(CancellationToken cancellationToken = default)
     {
+        await InitializeAsync(cancellationToken);
         await _database.WriteAsync(async (connection, transaction) =>
         {
             await using var command = connection.CreateCommand();
@@ -293,18 +458,20 @@ public sealed class HistoryRepository : IHistoryRepository
 
     public async Task<int> DeleteOlderThanAsync(DateTimeOffset cutoff, CancellationToken cancellationToken = default)
     {
+        await InitializeAsync(cancellationToken);
         return await _database.WriteAsync(async (connection, transaction) =>
         {
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = "DELETE FROM History WHERE CreatedAt < $cutoff";
-            command.Parameters.AddWithValue("$cutoff", cutoff.ToString("O", CultureInfo.InvariantCulture));
+            command.Parameters.AddWithValue("$cutoff", cutoff.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
             return await command.ExecuteNonQueryAsync(cancellationToken);
         }, cancellationToken);
     }
 
     public async Task<int> TrimAsync(int maxEntries, CancellationToken cancellationToken = default)
     {
+        await InitializeAsync(cancellationToken);
         maxEntries = Math.Max(1, maxEntries);
         return await _database.WriteAsync(async (connection, transaction) =>
         {
@@ -356,25 +523,15 @@ public sealed class HistoryRepository : IHistoryRepository
         await alter.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task<bool> ExistsAsync(SqliteConnection connection, SqliteTransaction transaction,
-        Guid jobId, Guid itemId, CancellationToken cancellationToken)
-    {
-        await using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = "SELECT COUNT(*) FROM History WHERE JobId=$jobId AND ItemId=$itemId";
-        command.Parameters.AddWithValue("$jobId", jobId.ToString("D"));
-        command.Parameters.AddWithValue("$itemId", itemId.ToString("D"));
-        var result = await command.ExecuteScalarAsync(cancellationToken);
-        return Convert.ToInt32(result, CultureInfo.InvariantCulture) > 0;
-    }
-
-    private static async Task InsertAsync(SqliteConnection connection, SqliteTransaction transaction,
+    // INFRA-18: INSERT OR IGNORE against UX_History_JobId_ItemId; returns
+    // true when a row was actually inserted (false = duplicate ignored).
+    private static async Task<bool> InsertAsync(SqliteConnection connection, SqliteTransaction transaction,
         HistoryEntry entry, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            INSERT INTO History (JobId, ItemId, Operation, Title, InputPath, OutputPath, InputFileName,
+            INSERT OR IGNORE INTO History (JobId, ItemId, Operation, Title, InputPath, OutputPath, InputFileName,
                 OutputFileName, InputBytes, OutputBytes, FormatId, SettingsJson, DurationMs, Status, Error,
                 ErrorDetails, ErrorCategory, EngineLog, WarningsJson, RequestedProvider, ActualProvider,
                 FallbackReason, RuntimeVersion, ModelId, CreatedAt, VerificationSummary,
@@ -409,13 +566,42 @@ public sealed class HistoryRepository : IHistoryRepository
         command.Parameters.AddWithValue("$fallback", (object?)entry.FallbackReason ?? DBNull.Value);
         command.Parameters.AddWithValue("$runtime", (object?)entry.RuntimeVersion ?? DBNull.Value);
         command.Parameters.AddWithValue("$model", (object?)entry.ModelId ?? DBNull.Value);
-        command.Parameters.AddWithValue("$created", entry.CreatedAt.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("$created", entry.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("$verification", (object?)entry.VerificationSummary ?? DBNull.Value);
         command.Parameters.AddWithValue("$pipelineId", (object?)entry.PipelineId?.ToString("D") ?? DBNull.Value);
         command.Parameters.AddWithValue("$pipelineName", (object?)entry.PipelineName ?? DBNull.Value);
         command.Parameters.AddWithValue("$pipelineStep", entry.PipelineStep);
         command.Parameters.AddWithValue("$pipelineStepCount", entry.PipelineStepCount);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    // INFRA-18: escape LIKE wildcards in user search text so '%'/'_'/'\'
+    // are matched literally (paired with ESCAPE '\' in the LIKE clauses).
+    private static string EscapeLike(string value) =>
+        value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    // X-01: imported history must never name a shell-executable/script file
+    // as an input/output: the UI "open output" sink shells the recorded path,
+    // so a crafted import re-arms code execution on a later click. Mirrors
+    // SafeFileOpen's denylist in the presentation layer.
+    private static readonly HashSet<string> UnsafeImportExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".lnk", ".msi", ".msp",
+        ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".jar",
+        ".dll", ".sys", ".drv", ".ocx", ".cpl", ".inf", ".reg", ".scf", ".gadget",
+        ".url", ".application", ".jnlp", ".sct", ".website"
+    };
+
+    private static bool IsUnsafeImportedPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        if (path.Contains("://", StringComparison.Ordinal)) return true;
+        if (!Path.IsPathFullyQualified(path)) return true;
+        if (path.IndexOf(':', 2) >= 0) return true; // drive colon only; no NTFS streams
+        // R-01: Win32 strips trailing dots/spaces, so judge the effective
+        // extension ("payload.exe." is an executable to the shell).
+        var effective = path.Trim().TrimEnd('.', ' ');
+        return UnsafeImportExtensions.Contains(Path.GetExtension(effective));
     }
 
     private static string? ValidateImportEntry(HistoryEntry entry)
@@ -427,6 +613,8 @@ public sealed class HistoryRepository : IHistoryRepository
         if (entry.CreatedAt == DateTimeOffset.MinValue) return "Record has no creation date.";
         if (entry.Title.Length > 4096) return "Record title is too long.";
         if (entry.InputPath?.Length > 32768 || entry.OutputPath?.Length > 32768) return "Record path is too long.";
+        if (IsUnsafeImportedPath(entry.InputPath) || IsUnsafeImportedPath(entry.OutputPath))
+            return "Record path is unsafe.";
         if (entry.ErrorDetails?.Length > 200_000 || entry.EngineLog?.Length > 200_000) return "Record diagnostic text is too long.";
         if (entry.WarningsJson?.Length > 1_000_000) return "Record warnings are too large.";
         return null;

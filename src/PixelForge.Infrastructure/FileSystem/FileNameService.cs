@@ -27,7 +27,7 @@ public sealed class FileNameService : IFileNameService
 
         var result = builder.ToString().Trim().TrimEnd('.');
         if (string.IsNullOrWhiteSpace(result)) result = "output";
-        if (ReservedNames.Contains(result)) result = "_" + result;
+        if (IsReservedDeviceName(result)) result = "_" + result;
         return Truncate(result, 120);
     }
 
@@ -77,6 +77,19 @@ public sealed class FileNameService : IFileNameService
         if (ext.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || ext.Contains(Path.DirectorySeparatorChar))
             throw new ArgumentException("The output extension is invalid.", nameof(extension));
         return ext.ToLowerInvariant();
+    }
+
+    // Windows reserves device names by the base name before the first dot,
+    // ignoring trailing dots/spaces: CON, CON.txt, CON., "CON ", "CON .txt"
+    // and LPT1.log all address the device, so test that base (B9), not the
+    // whole string.
+    private static bool IsReservedDeviceName(string value)
+    {
+        var baseName = value;
+        var dotIndex = value.IndexOf('.');
+        if (dotIndex >= 0) baseName = value[..dotIndex];
+        baseName = baseName.TrimEnd(' ', '.').Trim();
+        return baseName.Length > 0 && ReservedNames.Contains(baseName);
     }
 
     private static string Truncate(string value, int maxLength) =>

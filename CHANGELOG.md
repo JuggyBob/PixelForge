@@ -2,6 +2,31 @@
 
 All notable changes to PixelForge are documented here. The project follows Semantic Versioning for public releases.
 
+## [2.1.0] - 2026-12-14
+
+AI image generation release. Published **unsigned** (see [CODE_SIGNING.md](CODE_SIGNING.md)); the SignPath Foundation workflow in this repository is retained for a future signed release. Windows x64 only.
+
+### Added
+
+- **AI Images workspace with local text-to-image generation** through a downloadable stable-diffusion.cpp (sd.cpp) runtime: GGUF bundles (for example Z-Image Turbo) and SafeTensors checkpoints (for example SDXL-family models), Create/Edit/Transform/Inpaint/Extend/Reference modes, editable resolution, sampler and scheduler fields, seed controls, batch and runs, presets, a results gallery with copy and send-to-upscaler actions, and live step previews streamed from the server while sampling. Output can follow the input folder or a chosen folder, with optional hiding of generated files. The first-run onboarding tour now includes an AI Images step (11 steps total).
+- **Hardware-aware sd.cpp runtime selection** (AMD: ROCm, then Vulkan, then CPU; NVIDIA: CUDA 12, then Vulkan, then CPU; Intel: Vulkan, then CPU) with an explicit runtime-backend picker in the AI Images panel and in Settings. Alternative-backend updates require confirmation and never silently replace the installed backend.
+- **Generation in Pipelines**: the Generate image action is a source step that seeds its own inputs, and the "Generate and upscale images" template is source-first (Generate, then AI upscale, then Output, with no Input node). Input nodes remain addable and connectable for hybrid graphs that mix generated and on-disk files.
+
+### Fixed
+
+- Model downloads failing validation for every model: the subprocess validation host resolver could match the desktop apphost itself through a bare pixelforge.exe candidate, which exited without a verdict; only the cli\pixelforge.exe host is used now, the CLI host ships in cli\ in all builds, and the gated in-process fallback covers its absence.
+- ROCm runtime installs failing to load (libhipblaslt.dll not found): ROCm ships hipblaslt.dll while the sd.cpp build imports the lib-prefixed name; the installer now copies the shim into the runtime directory when missing (verified against ROCm 7.2).
+- Bundle components for folder-imported SD models could bind foreign VAE/text encoders from the scan root (for example Anima bound to Z-Image's VAE); external bundles now re-resolve against their own subtree on load and persist the correction.
+- The capability probe could permanently report the sd.cpp engine unavailable when engines were probed before lazy runtime-manager initialization; managers are now initialized before probing.
+- Pipeline editor crash when deleting the Input node on source-first graphs: all editor Input access is null-safe, Input is removable when a source action leads the graph, and the validator correctly counts absent-Input chains.
+- Editable AI combo boxes (Width, Height, Sampler, Scheduler) displaying blank despite valid values.
+- Runtime-not-installed panel: clipped buttons (now a single centered row in a wider card) and a duplicated status line.
+
+### Changed
+
+- Repeat SD model resolves use a size+mtime fingerprint fast path instead of re-hashing multi-GB bundles before every generation; the full SHA-256 verification still runs on first use per app session and after reloads.
+- FFmpeg pin updated to the 9.1 autobuild because the previous dated autobuild URL expired upstream.
+
 ## [2.0.0] - 2026-11-24
 
 First public feature release since 1.0.0. This release is published **unsigned**

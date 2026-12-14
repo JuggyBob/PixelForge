@@ -13,9 +13,10 @@ public interface INavigationService
     Frame? Frame { get; }
     string CurrentRoute { get; }
     void Initialize(Frame frame);
-    void Navigate(string route, object? parameter = null);
+    bool Navigate(string route, object? parameter = null);
     bool GoBack();
     event EventHandler<string>? Navigated;
+    event EventHandler<string>? NavigationFailed;
 }
 
 public sealed class NavigationService : INavigationService
@@ -29,6 +30,7 @@ public sealed class NavigationService : INavigationService
         ["Tools"] = typeof(ToolsPage),
         ["Watch"] = typeof(WatchFoldersPage),
         ["Upscaler"] = typeof(UpscalerPage),
+        ["AIImages"] = typeof(AIImagesPage),
         ["Ocr"] = typeof(OcrPage),
         ["VideoUpscaler"] = typeof(VideoUpscalerPage),
         ["Queue"] = typeof(QueuePage),
@@ -41,6 +43,7 @@ public sealed class NavigationService : INavigationService
     public Frame? Frame { get; private set; }
     public string CurrentRoute { get; private set; } = "Home";
     public event EventHandler<string>? Navigated;
+    public event EventHandler<string>? NavigationFailed;
 
     private string? _pendingRoute;
     private Stopwatch? _pendingNavigation;
@@ -54,6 +57,18 @@ public sealed class NavigationService : INavigationService
     public void Initialize(Frame frame)
     {
         Frame = frame;
+        frame.NavigationFailed += (_, e) =>
+        {
+            var failedRoute = _pendingRoute
+                ?? _routes.FirstOrDefault(r => r.Value == e.SourcePageType).Key
+                ?? CurrentRoute;
+            _pendingRoute = null;
+            _pendingNavigation = null;
+            _logger.LogError(e.Exception,
+                "Navigation failed for {Route} ({PageType}); current route remains {CurrentRoute}",
+                failedRoute, e.SourcePageType?.Name, CurrentRoute);
+            NavigationFailed?.Invoke(this, failedRoute);
+        };
         frame.Navigated += (_, e) =>
         {
             CurrentRoute = _routes.FirstOrDefault(r => r.Value == e.SourcePageType).Key ?? "Home";
@@ -81,12 +96,29 @@ public sealed class NavigationService : INavigationService
         };
     }
 
-    public void Navigate(string route, object? parameter = null)
+    public bool Navigate(string route, object? parameter = null)
     {
-        if (Frame is null || !_routes.TryGetValue(route, out var type)) return;
+        if (Frame is null)
+        {
+            _logger.LogWarning("Navigation to {Route} ignored: frame is not initialized", route);
+            return false;
+        }
+        if (!_routes.TryGetValue(route, out var type))
+        {
+            _logger.LogWarning("Navigation to unknown route {Route} ignored", route);
+            return false;
+        }
         _pendingRoute = route;
         _pendingNavigation = Stopwatch.StartNew();
-        Frame.Navigate(type, parameter, new EntranceNavigationTransitionInfo());
+        var started = Frame.Navigate(type, parameter, new EntranceNavigationTransitionInfo());
+        if (!started)
+        {
+            _pendingRoute = null;
+            _pendingNavigation = null;
+            _logger.LogWarning("Frame.Navigate returned false for route {Route}; selection must not move", route);
+            NavigationFailed?.Invoke(this, route);
+        }
+        return started;
     }
 
     public bool GoBack()

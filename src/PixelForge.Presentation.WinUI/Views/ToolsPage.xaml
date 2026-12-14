@@ -253,6 +253,12 @@
                                         <FontIcon Glyph="&#xE8B7;" FontSize="13" />
                                     </Button>
                                 </Grid>
+                                <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                          IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="ToolsHideGenerated" />
+                                <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                          IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="ToolsUseInputFolder" />
                             </StackPanel>
 
                             <Grid ColumnSpacing="8">

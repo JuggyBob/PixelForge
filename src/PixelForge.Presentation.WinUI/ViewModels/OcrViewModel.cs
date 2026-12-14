@@ -137,9 +137,9 @@ public sealed partial class OcrModelItem : ObservableObject
     public bool IsInstalled => Installed is { IsValid: true };
     public bool HasError => !string.IsNullOrWhiteSpace(Error);
     public string StatusText => IsDownloading
-        ? (IsCancelling ? "Cancelling…" : ProgressText)
-        : HasError ? "Download failed"
-        : IsInstalled ? "Installed" : "Download required";
+        ? (IsCancelling ? Loc.T("Cancelling…") : ProgressText)
+        : HasError ? Loc.T("Download failed")
+        : IsInstalled ? Loc.T("Installed") : Loc.T("Download required");
     public bool CanDownload => !IsInstalled && !IsDownloading;
     public bool CanRemove => IsInstalled && !IsDownloading;
     public bool NeedsDownload => !IsInstalled && !IsDownloading;
@@ -163,6 +163,10 @@ public sealed partial class OcrModelItem : ObservableObject
     }
 
     public void RefreshLocalization() => OnPropertyChanged(string.Empty);
+
+    // CAI-23: IsCancelling must refresh StatusText so "Cancelling…" shows
+    // immediately instead of waiting for the next progress report.
+    partial void OnIsCancellingChanged(bool value) => OnPropertyChanged(nameof(StatusText));
 
     public void Begin(string text)
     {
@@ -198,7 +202,7 @@ public sealed partial class OcrModelItem : ObservableObject
         IsDownloading = false;
         IsCancelling = false;
         Progress = 100;
-        ProgressText = "Installed";
+        ProgressText = Loc.T("Installed");
         NotifyState();
     }
 
@@ -251,7 +255,12 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
     private readonly Dictionary<Guid, string> _reviewFiles = [];
     private bool _disposed;
 
-    public OcrViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
+    private bool _queueing;
+
+        [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _useInputFolder;
+
+public OcrViewModel(ICapabilityRegistry registry, IMediaInspector inspector, IFolderScanner scanner,
         IThumbnailService thumbnails, IFilePickerService filePicker, IJobService jobs, IOcrModelManager ocrModels,
         IOcrReviewService ocrReview, ISettingsService settings, IAppPaths paths, INavigationService navigation,
         IModelPanelService modelPanel, IDialogService dialogs, INotificationService notifications, IAppLogger logger)
@@ -336,7 +345,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _hasPages;
     [ObservableProperty] private int _pageCount;
     [ObservableProperty] private bool _canQueue;
-    [ObservableProperty] private string _statusText = "Add scanned pages, photos or screenshots to begin.";
+    [ObservableProperty] private string _statusText = Loc.T("Add scanned pages, photos or screenshots to begin.");
     [ObservableProperty] private string _modelStatus = "";
     public string ModelBadge => SelectedModel is null
         ? Loc.T("OCR · local inference")
@@ -401,17 +410,17 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
             {
                 if (!info.IsReadable || info.Category != MediaCategory.Image)
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, info.Error ?? "Not a readable image", false));
+                    skipped.Add(new ScanSkipItem(info.FileName, info.Error ?? Loc.T("Not a readable image"), false));
                     continue;
                 }
                 if (info.IsAnimated || info.IsMultipage)
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, "Animated and multi-page images cannot be used as a single OCR page.", true));
+                    skipped.Add(new ScanSkipItem(info.FileName, Loc.T("Animated and multi-page images cannot be used as a single OCR page."), true));
                     continue;
                 }
                 if (info.IsVector)
                 {
-                    skipped.Add(new ScanSkipItem(info.FileName, "Vector images must be rasterized before OCR.", true));
+                    skipped.Add(new ScanSkipItem(info.FileName, Loc.T("Vector images must be rasterized before OCR."), true));
                     continue;
                 }
 
@@ -449,6 +458,9 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         IsScanning = true;
         IsBusy = true;
         _hasScanResult = false;
+        // CAI-28: a new scan replaces (never appends to) prior skip results.
+        Skipped.Clear();
+        OnPropertyChanged(nameof(HasSkipped));
         ScanSummary = Loc.T("Scanning folder…");
         HasScanSummary = true;
         try
@@ -465,15 +477,33 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
                 ExcludeDirectory = OutputDirectory
             }, progress);
             foreach (var file in result.Files.Where(f => !f.IsSupported || !f.IsValid))
-                Skipped.Add(new ScanSkipItem(file.RelativePath, file.Reason ?? "Skipped", !file.IsSupported));
+            {
+                var skip = new ScanSkipItem(file.RelativePath, file.Reason ?? Loc.T("Skipped"), !file.IsSupported);
+                if (!Skipped.Contains(skip)) Skipped.Add(skip);
+            }
             var included = result.IncludedFiles.Where(f => f.Info is not null).ToList();
-            var sorted = SortFiles(included, SelectedSort?.Value ?? OcrSortMode.FilenameNaturalAscending);
             var known = Pages.Select(p => p.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var toAdd = included.Where(f => !known.Contains(f.Path)).ToList();
+            var sortMode = SelectedSort?.Value ?? OcrSortMode.FilenameNaturalAscending;
+            // Capture dates are not carried by MediaInfo/ScannedFile, so for
+            // the EXIF modes they must be read before sorting, via the same
+            // System.Photo.DateTaken path used for single files. The dates
+            // read here are reused for the page wrappers below.
+            var captureDates = new Dictionary<string, DateTimeOffset?>(StringComparer.OrdinalIgnoreCase);
+            if (sortMode is OcrSortMode.CaptureDateOldest or OcrSortMode.CaptureDateNewest)
+            {
+                foreach (var file in toAdd)
+                    captureDates[file.Path] = await TryGetCaptureDateAsync(file.Path);
+            }
+
+            var sorted = SortFiles(toAdd, sortMode, captureDates);
             var added = 0;
             foreach (var file in sorted)
             {
                 if (file.Info is null || known.Contains(file.Path)) continue;
-                var captureDate = await TryGetCaptureDateAsync(file.Path);
+                var captureDate = captureDates.TryGetValue(file.Path, out var knownDate)
+                    ? knownDate
+                    : await TryGetCaptureDateAsync(file.Path);
                 Pages.Add(new OcrPageItem(file.Info, Pages.Count + 1, _thumbnails, RemovePage, Reorder, captureDate));
                 known.Add(file.Path);
                 added++;
@@ -626,10 +656,12 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         var cts = new CancellationTokenSource();
         var previous = _modelCts;
         _modelCts = cts;
+        // CAI-23: cancel only. The previous download task may still hold
+        // the previous token; disposing its CTS risks ObjectDisposedException
+        // surfacing instead of a clean cancellation.
         previous?.Cancel();
-        previous?.Dispose();
         var item = SelectedModel;
-        item.Begin("Starting download…");
+        item.Begin(Loc.T("Starting download…"));
         ModelStatus = item.StatusText;
         try
         {
@@ -637,30 +669,34 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
             {
                 if (_dispatcher.HasThreadAccess) item.Report(value);
                 else _dispatcher.TryEnqueue(() => item.Report(value));
-                ModelStatus = item.ProgressText;
+                // CAI-23: a superseded download must not overwrite the
+                // current model's status.
+                if (ReferenceEquals(_modelCts, cts)) ModelStatus = item.ProgressText;
             });
             var result = await _ocrModels.DownloadAsync(item.Id, progress, cts.Token);
             if (result.Success)
             {
                 item.SetInstalled(result.Model);
                 item.Complete();
-                ModelStatus = $"{item.Name} installed";
-                _notifications.Notify("OCR model installed", item.Name, NotificationSeverity.Success);
+                if (ReferenceEquals(_modelCts, cts)) ModelStatus = Loc.F("{0} installed", item.Name);
+                _notifications.Notify(Loc.T("OCR model installed"), item.Name, NotificationSeverity.Success);
                 RefreshPageState();
                 ScheduleValidation();
             }
             else
             {
-                item.Fail(result.Error ?? "Download failed", result.Details);
-                ModelStatus = item.Error;
+                item.Fail(result.Error ?? Loc.T("Download failed"), result.Details);
+                if (ReferenceEquals(_modelCts, cts)) ModelStatus = item.Error;
                 if (!cts.IsCancellationRequested)
                     await _dialogs.ShowErrorAsync("OCR model download failed", item.Error, item.ErrorDetails);
             }
         }
         catch (OperationCanceledException)
         {
-            item.Fail("Download cancelled", null);
-            ModelStatus = "Download cancelled";
+            item.Fail(Loc.T("Download cancelled"), null);
+            // CAI-23: only the current download may write ModelStatus; a
+            // superseded task's catch must not overwrite model B's status.
+            if (ReferenceEquals(_modelCts, cts)) ModelStatus = Loc.T("Download cancelled");
         }
         finally
         {
@@ -688,7 +724,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         if (removed)
         {
             SelectedModel.SetInstalled(null);
-            ModelStatus = $"{SelectedModel.Name} removed";
+            ModelStatus = Loc.F("{0} removed", SelectedModel.Name);
             RefreshPageState();
             ScheduleValidation();
         }
@@ -697,6 +733,10 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task AddToQueueAsync()
     {
+        if (_queueing) return;
+        _queueing = true;
+        try
+        {
         if (Pages.Count == 0)
         {
             await _dialogs.ShowMessageAsync("No pages to process", "Add at least one image page first.");
@@ -761,6 +801,12 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
             _logger.LogError(ex, "Could not queue OCR job");
             await _dialogs.ShowErrorAsync("Could not add the OCR job", ex.Message, ex.ToString());
         }
+        }
+        finally
+        {
+            _queueing = false;
+            UpdateCanQueue();
+        }
     }
 
     private bool HasCurrentReview =>
@@ -774,7 +820,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
     private async Task<bool> RunReviewAsync()
     {
         IsBusy = true;
-        StatusText = "Recognizing pages for review…";
+        StatusText = Loc.T("Recognizing pages for review…");
         try
         {
             var settings = new OcrSettings
@@ -785,12 +831,12 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
                 PagePaths = Pages.Select(p => p.FilePath).ToList()
             };
             var progress = new Progress<ProcessingProgress>(value =>
-                _dispatcher.TryEnqueue(() => StatusText = value.Message ?? "Recognizing pages for review…"));
+                _dispatcher.TryEnqueue(() => StatusText = value.Message ?? Loc.T("Recognizing pages for review…")));
             var result = await _ocrReview.RecognizeAsync(settings, progress);
             if (!result.Success)
             {
-                await _dialogs.ShowErrorAsync("OCR review could not run",
-                    result.Error ?? "The selected model could not recognize these pages.", result.ErrorDetails);
+                await _dialogs.ShowErrorAsync(Loc.T("OCR review could not run"),
+                    result.Error ?? Loc.T("The selected model could not recognize these pages."), result.ErrorDetails);
                 return false;
             }
 
@@ -810,7 +856,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
             _reviewedProvider = result.Provider;
             _reviewedRuntimeVersion = result.RuntimeVersion;
             _reviewedSignature = CurrentReviewSignature;
-            StatusText = "Reviewed OCR text is ready to queue.";
+            StatusText = Loc.T("Reviewed OCR text is ready to queue.");
             return true;
         }
         catch (Exception ex)
@@ -836,6 +882,8 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
             Preprocess = Preprocess,
             DocumentName = string.IsNullOrWhiteSpace(DocumentName) ? "ScannedDocument_OCR" : DocumentName.Trim(),
             OutputDirectory = OutputDirectory,
+            HideOutputFiles = HideGeneratedFiles,
+            UseInputFolderAsOutput = UseInputFolder,
             CollisionPolicy = SelectedCollision?.Policy ?? CollisionPolicy.UniqueName,
             ExecutionProvider = _settings.Settings.Ocr.ExecutionProvider,
             PagePaths = inputs.Select(i => i.Path).ToList(),
@@ -871,6 +919,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
                         ?? Models.FirstOrDefault(m => m.IsInstalled)
                         ?? Models.FirstOrDefault(m => m.Id == preferredModel)
                         ?? Models.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedModel));
         UpdateModelStatus();
     }
 
@@ -905,7 +954,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
     {
         if (SelectedModel is null)
         {
-            ModelStatus = "No OCR model is available.";
+            ModelStatus = Loc.T("No OCR model is available.");
             return;
         }
         ModelStatus = SelectedModel.IsInstalled
@@ -939,7 +988,7 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
 
     private void UpdateCanQueue()
     {
-        CanQueue = Pages.Count > 0 && SelectedModel is { IsInstalled: true } && !HasValidationErrors && !IsBusy;
+        CanQueue = Pages.Count > 0 && SelectedModel is { IsInstalled: true } && !HasValidationErrors && !IsBusy && !_queueing;
     }
 
     private void RenumberPages()
@@ -956,15 +1005,21 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
 
     private void AddSkipped(IReadOnlyList<ScanSkipItem> skipped)
     {
-        foreach (var item in skipped) Skipped.Add(item);
+        // CAI-28: dedupe so repeated imports/scans cannot accumulate
+        // identical skip rows (record equality covers name+reason+flag).
+        foreach (var item in skipped)
+        {
+            if (!Skipped.Contains(item)) Skipped.Add(item);
+        }
         OnPropertyChanged(nameof(HasSkipped));
     }
 
     private void ScheduleValidation()
     {
         if (_disposed || Pages.Count == 0) { SetValidation(null); return; }
+        // CAI-17: cancel only; never dispose a CTS an in-flight validation
+        // may still hold a token from.
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _validationCts = new CancellationTokenSource();
         _ = ValidateAsync(_validationCts.Token);
     }
@@ -1011,37 +1066,88 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         ScheduleValidation();
     }
 
+    // CAI-22: SortPages and SortFiles share ONE ordering policy: primary key
+    // per mode, then natural file name, then path. Same mode therefore
+    // yields the same order whether reached via folder import or re-sort.
+    // Capture-date nulls sort as MinValue in both paths (first in Oldest
+    // modes, last in Newest modes).
     private IReadOnlyList<OcrPageItem> SortPages(IReadOnlyList<OcrPageItem> pages, OcrSortMode mode)
     {
         return mode switch
         {
-            OcrSortMode.FilenameNaturalAscending => pages.OrderBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.FilenameNaturalDescending => pages.OrderByDescending(p => p.FileName, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.CreatedOldest => pages.OrderBy(p => p.CreatedUtc).ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.CreatedNewest => pages.OrderByDescending(p => p.CreatedUtc).ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.ModifiedOldest => pages.OrderBy(p => p.ModifiedUtc).ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.ModifiedNewest => pages.OrderByDescending(p => p.ModifiedUtc).ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
+            OcrSortMode.FilenameNaturalAscending => pages
+                .OrderBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.FilenameNaturalDescending => pages
+                .OrderByDescending(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CreatedOldest => pages.OrderBy(p => p.CreatedUtc)
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CreatedNewest => pages.OrderByDescending(p => p.CreatedUtc)
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.ModifiedOldest => pages.OrderBy(p => p.ModifiedUtc)
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.ModifiedNewest => pages.OrderByDescending(p => p.ModifiedUtc)
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
             OcrSortMode.CaptureDateOldest => pages.OrderBy(p => p.CaptureDate ?? DateTimeOffset.MinValue)
-                .ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
             OcrSortMode.CaptureDateNewest => pages.OrderByDescending(p => p.CaptureDate ?? DateTimeOffset.MinValue)
-                .ThenBy(p => p.FileName, NaturalStringComparer.Instance).ToList(),
+                .ThenBy(p => p.FileName, NaturalStringComparer.Instance)
+                .ThenBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList(),
             _ => pages.OrderBy(p => p.FilePath, StringComparer.OrdinalIgnoreCase).ToList()
         };
     }
 
-    private static IReadOnlyList<ScannedFile> SortFiles(IReadOnlyList<ScannedFile> files, OcrSortMode mode)
+    private static IReadOnlyList<ScannedFile> SortFiles(IReadOnlyList<ScannedFile> files, OcrSortMode mode,
+        IReadOnlyDictionary<string, DateTimeOffset?>? captureDates = null)
     {
         return mode switch
         {
-            OcrSortMode.FilenameNaturalDescending => files.OrderByDescending(f => f.RelativePath, NaturalStringComparer.Instance).ToList(),
-            OcrSortMode.CreatedOldest => files.OrderBy(f => SafeTime(f.Path, true)).ToList(),
-            OcrSortMode.CreatedNewest => files.OrderByDescending(f => SafeTime(f.Path, true)).ToList(),
-            OcrSortMode.ModifiedOldest => files.OrderBy(f => SafeTime(f.Path, false)).ToList(),
-            OcrSortMode.ModifiedNewest => files.OrderByDescending(f => SafeTime(f.Path, false)).ToList(),
+            // CAI-22: same keys/tie-breaks as SortPages (file name extracted
+            // from the relative path, then the relative path itself).
+            OcrSortMode.FilenameNaturalDescending => files
+                .OrderByDescending(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CreatedOldest => files.OrderBy(f => SafeTime(f.Path, true))
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CreatedNewest => files.OrderByDescending(f => SafeTime(f.Path, true))
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.ModifiedOldest => files.OrderBy(f => SafeTime(f.Path, false))
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.ModifiedNewest => files.OrderByDescending(f => SafeTime(f.Path, false))
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CaptureDateOldest => files
+                .OrderBy(f => CaptureDateFor(f, captureDates) ?? DateTimeOffset.MinValue)
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
+            OcrSortMode.CaptureDateNewest => files
+                .OrderByDescending(f => CaptureDateFor(f, captureDates) ?? DateTimeOffset.MinValue)
+                .ThenBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList(),
             OcrSortMode.FullPathAscending => files.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList(),
-            _ => files.OrderBy(f => f.RelativePath, NaturalStringComparer.Instance).ToList()
+            _ => files.OrderBy(f => FileNameOf(f.RelativePath), NaturalStringComparer.Instance)
+                .ThenBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase).ToList()
         };
     }
+
+    private static string FileNameOf(string path)
+    {
+        var name = Path.GetFileName(path);
+        return string.IsNullOrEmpty(name) ? path : name;
+    }
+
+    private static DateTimeOffset? CaptureDateFor(ScannedFile file,
+        IReadOnlyDictionary<string, DateTimeOffset?>? captureDates) =>
+        captureDates is not null && captureDates.TryGetValue(file.Path, out var date) ? date : null;
 
     private static DateTime SafeTime(string path, bool created)
     {
@@ -1119,9 +1225,14 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         }
         if (!_trackedJobs.Contains(e.Job.Id)) return;
         JobStatus = LocalizationService.F("{0} · {1}", LocalizationService.T(e.Job.StateText), e.Job.Title);
-        if (e.Job.IsTerminal && _reviewFiles.Remove(e.Job.Id, out var reviewPath))
+        if (e.Job.IsTerminal)
         {
-            try { if (File.Exists(reviewPath)) File.Delete(reviewPath); } catch { }
+            // CAI-27: terminal jobs leave the tracked set.
+            _trackedJobs.Remove(e.Job.Id);
+            if (_reviewFiles.Remove(e.Job.Id, out var reviewPath))
+            {
+                try { if (File.Exists(reviewPath)) File.Delete(reviewPath); } catch { }
+            }
         }
         if (e.Job.State == JobState.Completed)
         {
@@ -1174,7 +1285,6 @@ public sealed partial class OcrViewModel : ObservableObject, IDisposable
         _jobs.JobChanged -= OnJobChanged;
         _ocrModels.ModelsChanged -= OnModelsChanged;
         _validationCts?.Cancel();
-        _validationCts?.Dispose();
         _modelCts?.Cancel();
         _modelCts?.Dispose();
         foreach (var path in _reviewFiles.Values)

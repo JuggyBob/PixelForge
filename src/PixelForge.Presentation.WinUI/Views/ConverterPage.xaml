@@ -324,6 +324,13 @@
                                            TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding CurrentWorkspace.EffectiveOutputDirectory, Converter={StaticResource Localize}}" />
                             </StackPanel>
 
+                            <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                      IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                      AutomationProperties.AutomationId="ConverterHideGenerated" />
+                            <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                      IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                      AutomationProperties.AutomationId="ConverterUseInputFolder" />
+
                             <Expander loc:Loc.Header="Per-format destinations" IsExpanded="False" HorizontalAlignment="Stretch"
                                       loc:Loc.AutomationName="Per-format output destinations">
                                 <StackPanel Spacing="6" Padding="2,4">
@@ -407,7 +414,7 @@
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Image.ShowTiffCompression, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="TIFF compression" Style="{StaticResource CaptionTextStyle}" />
-                                    <ComboBox ItemsSource="{Binding Image.TiffCompressionOptions}" SelectedItem="{Binding Image.TiffCompression, Mode=TwoWay}" />
+                                    <ComboBox ItemsSource="{Binding Image.TiffCompressionOptions}" SelectedItem="{Binding Image.TiffCompression, Mode=TwoWay}" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Image.ShowIcoSizes, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Icon sizes" Style="{StaticResource CaptionTextStyle}" />
@@ -430,17 +437,17 @@
                                 <StackPanel Spacing="4" Visibility="{Binding Image.EnableResize, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Resize mode" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Image.ResizeModes}" SelectedItem="{Binding Image.ResizeMode, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Resampling" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Image.ResamplingOptions}" SelectedItem="{Binding Image.Resampling, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Image.ShowTransparency, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Transparency" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Image.TransparencyOptions}" SelectedItem="{Binding Image.Transparency, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Image.ShowBackgroundColor, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Background colour (hex)" Style="{StaticResource CaptionTextStyle}" />
@@ -461,23 +468,23 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Audio codec" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Audio.Codecs}" SelectedItem="{Binding Audio.SelectedCodec, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Encoder" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Audio.Encoders}" SelectedItem="{Binding Audio.SelectedEncoder, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                     <TextBlock Text="{Binding Audio.EncoderHint, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Audio.ShowRateControl, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Rate control" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Audio.RateControlOptions}" SelectedItem="{Binding Audio.SelectedRateControl, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Audio.ShowBitrate, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Bitrate" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Audio.BitrateOptions}" SelectedItem="{Binding Audio.SelectedBitrate, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="6" Visibility="{Binding Audio.ShowVariableQuality, Converter={StaticResource BoolToVisibility}}">
                                     <Grid>
@@ -501,12 +508,12 @@
                                     <StackPanel Spacing="4">
                                         <TextBlock loc:Loc.Text="Sample rate" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding Audio.SampleRateOptions}" SelectedItem="{Binding Audio.SelectedSampleRate, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Spacing="4">
                                         <TextBlock loc:Loc.Text="Channels" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding Audio.ChannelOptions}" SelectedItem="{Binding Audio.SelectedChannels, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </StackPanel>
                                 </Grid>
                                 <ToggleSwitch loc:Loc.Header="Preserve metadata" IsOn="{Binding CurrentWorkspace.PreserveMetadata, Mode=TwoWay}" />
@@ -524,18 +531,18 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Video codec" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.VideoCodecs}" SelectedItem="{Binding Video.SelectedVideoCodec, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Video.IsVideoCopy, Converter={StaticResource InverseBoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Encoder" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.VideoEncoders}" SelectedItem="{Binding Video.SelectedVideoEncoder, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayName" />
+                                              DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
                                     <TextBlock Text="{Binding Video.EncoderHint, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Video.ShowRateControl, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Rate control" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.RateControlOptions}" SelectedItem="{Binding Video.SelectedRateControl, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="6" Visibility="{Binding Video.ShowQuality, Converter={StaticResource BoolToVisibility}}">
                                     <Grid>
@@ -552,32 +559,32 @@
                                 </StackPanel>
                                 <StackPanel Spacing="4" Visibility="{Binding Video.ShowEncoderPresets, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Encoder preset" Style="{StaticResource CaptionTextStyle}" />
-                                    <ComboBox ItemsSource="{Binding Video.EncoderPresets}" SelectedItem="{Binding Video.SelectedEncoderPreset, Mode=TwoWay}" />
+                                    <ComboBox ItemsSource="{Binding Video.EncoderPresets}" SelectedItem="{Binding Video.SelectedEncoderPreset, Mode=TwoWay}" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock loc:Loc.Text="Quality preset" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.PresetOptions}" SelectedItem="{Binding Video.SelectedPreset, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <StackPanel Spacing="8">
                                     <TextBlock loc:Loc.Text="Audio" Style="{StaticResource CardTitleTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.AudioCodecs}" SelectedItem="{Binding Video.SelectedAudioCodec, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     <ComboBox ItemsSource="{Binding Video.AudioEncoders}" SelectedItem="{Binding Video.SelectedAudioEncoder, Mode=TwoWay}"
                                               DisplayMemberPath="DisplayName"
-                                              Visibility="{Binding Video.ShowAudioSettings, Converter={StaticResource BoolToVisibility}}" />
+                                              Visibility="{Binding Video.ShowAudioSettings, Converter={StaticResource BoolToVisibility}}" HorizontalAlignment="Stretch" />
                                     <ComboBox ItemsSource="{Binding Video.AudioBitrateOptions}" SelectedItem="{Binding Video.SelectedAudioBitrate, Mode=TwoWay}"
                                               DisplayMemberPath="DisplayLabel"
-                                              Visibility="{Binding Video.ShowAudioBitrate, Converter={StaticResource BoolToVisibility}}" />
+                                              Visibility="{Binding Video.ShowAudioBitrate, Converter={StaticResource BoolToVisibility}}" HorizontalAlignment="Stretch" />
                                     <Grid ColumnSpacing="8" Visibility="{Binding Video.ShowAudioSettings, Converter={StaticResource BoolToVisibility}}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <ComboBox ItemsSource="{Binding Video.SampleRateOptions}" SelectedItem="{Binding Video.SelectedAudioSampleRate, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                         <ComboBox Grid.Column="1" ItemsSource="{Binding Video.ChannelOptions}" SelectedItem="{Binding Video.SelectedAudioChannels, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayLabel" />
+                                                  DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                     </Grid>
                                 </StackPanel>
                                 <ToggleSwitch loc:Loc.Header="Resize video" IsOn="{Binding Video.EnableResize, Mode=TwoWay}"
@@ -595,7 +602,7 @@
                                 <StackPanel Spacing="4" Visibility="{Binding Video.EnableResize, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Resize mode" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.ResizeModes}" SelectedItem="{Binding Video.SelectedResizeMode, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <NumberBox loc:Loc.Header="Frame rate (0 = source)" Minimum="0" Maximum="240" SmallChange="1"
                                            SpinButtonPlacementMode="Compact" Value="{Binding Video.FrameRate, Mode=TwoWay}"
@@ -603,7 +610,7 @@
                                 <StackPanel Spacing="4" Visibility="{Binding Video.ShowSubtitles, Converter={StaticResource BoolToVisibility}}">
                                     <TextBlock loc:Loc.Text="Subtitles" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding Video.SubtitleModes}" SelectedItem="{Binding Video.SelectedSubtitleMode, Mode=TwoWay}"
-                                              DisplayMemberPath="DisplayLabel" />
+                                              DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 </StackPanel>
                                 <ToggleSwitch loc:Loc.Header="Preserve chapters" IsOn="{Binding Video.PreserveChapters, Mode=TwoWay}"
                                               Visibility="{Binding Video.ShowChapters, Converter={StaticResource BoolToVisibility}}" />

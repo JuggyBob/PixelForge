@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using ImageMagick;
@@ -6,6 +7,8 @@ using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using PixelForge.Domain;
 using PixelForge.Domain.Capabilities;
+using PixelForge.Domain.Concurrency;
+using PixelForge.Domain.Constants;
 using PixelForge.Domain.Interfaces;
 using PixelForge.Domain.Models;
 using PixelForge.Engines.Images;
@@ -23,17 +26,13 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
     private readonly IAppPaths _paths;
     private readonly ILogger<ImageToolsEngine> _logger;
     private readonly object _sessionLock = new();
+    private const string BundledBackgroundModelId = "u2netp";
     private readonly string? _backgroundModelPath;
     private readonly string? _runtimeError;
     private readonly bool _cpuAvailable;
     private readonly bool _directMlAvailable;
     private readonly string _runtimeVersion;
-    private InferenceSession? _backgroundSession;
-    private string? _backgroundInputName;
-    private string? _backgroundOutputName;
-    private long _backgroundModelTicks;
-    private static bool _magickInitialized;
-    private static readonly object MagickInitLock = new();
+    private readonly ConcurrentDictionary<BackgroundSessionKey, BackgroundSessionHolder> _backgroundSessions = new();
 
     public ImageToolsEngine(ImageEngine imageEngine, IAppPaths paths, ILogger<ImageToolsEngine> logger)
     {
@@ -60,22 +59,17 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
     public string Id => EngineIds.ImageTools;
     public string DisplayName => "Image tools";
-    public MediaCategory[] Categories => [MediaCategory.Image];
+    public IReadOnlyList<MediaCategory> Categories => [MediaCategory.Image];
 
-    private static void EnsureMagickInitialized()
+    // IMG-20: single-sourced in Domain.Constants.ImageLimits.
+    private static void EnsureMagickInitialized() => ImageLimits.EnsureMagickConfigured(() =>
     {
-        if (_magickInitialized) return;
-        lock (MagickInitLock)
-        {
-            if (_magickInitialized) return;
-            ResourceLimits.Memory = 1536UL * 1024 * 1024;
-            ResourceLimits.Disk = 8192UL * 1024 * 1024;
-            ResourceLimits.Thread = (ulong)Math.Clamp(Environment.ProcessorCount, 1, 8);
-            ResourceLimits.Width = 32768;
-            ResourceLimits.Height = 32768;
-            _magickInitialized = true;
-        }
-    }
+        ResourceLimits.Memory = ImageLimits.MagickMemoryLimitBytes;
+        ResourceLimits.Disk = ImageLimits.MagickDiskLimitBytes;
+        ResourceLimits.Thread = ImageLimits.MagickThreadLimit;
+        ResourceLimits.Width = (ulong)ImageLimits.MagickWidthLimit;
+        ResourceLimits.Height = (ulong)ImageLimits.MagickHeightLimit;
+    });
 
     public Task<EngineCapability> ProbeAsync(CancellationToken cancellationToken = default)
     {
@@ -172,6 +166,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             if (_backgroundModelPath is null)
                 issues.Add(ValidationIssue.Error("image.tools.model",
                     "The bundled background-removal model (u2netp) was not found."));
+            if (!IsBundledBackgroundModel(settings.BackgroundModelId))
+                issues.Add(ValidationIssue.Warning("image.tools.model",
+                    UnsupportedBackgroundModelWarning(settings.BackgroundModelId)));
             if (!_cpuAvailable && !_directMlAvailable)
                 issues.Add(ValidationIssue.Error("image.tools.runtime",
                     _runtimeError ?? "The AI runtime is unavailable, so background removal cannot run."));
@@ -214,13 +211,20 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             return ProcessingResult.Fail("The image tool settings are invalid.");
         try
         {
-            return settings.Tool switch
+            // IMG-10: the Magick stretches below are synchronous native work;
+            // running them on the thread pool keeps the caller responsive and
+            // lets the per-step token checks inside bound cancellation
+            // latency to one step. Task.Run abandon-not-stop: cancelling
+            // abandons the await, but an in-flight native step runs to its
+            // next check - every path re-checks the token immediately before
+            // writing the temp output so a cancelled job does not write it.
+            return await Task.Run(() => settings.Tool switch
             {
-                ImageToolOperation.RemoveBackground => await ProcessBackgroundRemovalAsync(request, settings, progress, cancellationToken),
-                ImageToolOperation.BatchEdit => await ProcessBatchEditAsync(request, settings, progress, cancellationToken),
-                ImageToolOperation.EditMetadata => await ProcessMetadataAsync(request, settings, progress, cancellationToken),
-                _ => await ProcessOptimizeAsync(request, settings, progress, cancellationToken)
-            };
+                ImageToolOperation.RemoveBackground => ProcessBackgroundRemovalAsync(request, settings, progress, cancellationToken),
+                ImageToolOperation.BatchEdit => ProcessBatchEditAsync(request, settings, progress, cancellationToken),
+                ImageToolOperation.EditMetadata => ProcessMetadataAsync(request, settings, progress, cancellationToken),
+                _ => ProcessOptimizeAsync(request, settings, progress, cancellationToken)
+            }, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -259,7 +263,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
                 var issues = new List<ValidationIssue>();
                 if (settings is not null)
                 {
-                    var expected = ExpectedDimensions(settings, request.InputInfo);
+                    // IMG-12: expected dims derive from the actual input
+                    // file (ping) when InputInfo is absent/stale.
+                    var expected = ExpectedDimensions(settings, ResolveVerifyInputDimensions(request));
                     if (expected is { } dimensions && dimensions.Width > 0 && dimensions.Height > 0 &&
                         ((int)image.Width != dimensions.Width || (int)image.Height != dimensions.Height))
                     {
@@ -320,6 +326,10 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
                     ActualInfo = info
                 };
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 return VerificationResult.Fail("The output image could not be reopened.", details: ex.ToString());
@@ -337,6 +347,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         var stopwatch = Stopwatch.StartNew();
         var format = FormatCatalog.FindById(request.OutputFormatId) ?? FormatCatalog.FindById(settings.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output image format is unknown.");
+        // IMG-17: same CanWrite predicate as ValidateAsync (svg/heic/psd excluded).
+        if (!ImageFormatMapper.CanWrite(format.Id))
+            return ProcessingResult.Fail($"The image engine cannot write {format.DisplayName}.");
         var magickFormat = ImageFormatMapper.ToMagick(format.Id);
         if (magickFormat is null) return ProcessingResult.Fail($"The image engine cannot encode {format.DisplayName}.");
 
@@ -349,13 +362,13 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         var hadAlpha = image.HasAlpha && !image.IsOpaque;
         if (hadAlpha && !format.SupportsAlpha)
         {
-            image.BackgroundColor = new MagickColor(settings.PreserveAlpha ? "#FFFFFF" : settings.BackgroundColor);
+            image.BackgroundColor = new MagickColor(settings.PreserveAlpha ? "#FFFFFF" : ResolveFlattenColor(settings));
             image.Alpha(AlphaAction.Remove);
             warnings.Add($"{format.DisplayName} cannot store transparency; the image was flattened.");
         }
         else if (!settings.PreserveAlpha)
         {
-            image.BackgroundColor = new MagickColor(settings.BackgroundColor);
+            image.BackgroundColor = new MagickColor(ResolveFlattenColor(settings));
             image.Alpha(AlphaAction.Remove);
         }
 
@@ -381,6 +394,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         var stopwatch = Stopwatch.StartNew();
         var format = FormatCatalog.FindById(request.OutputFormatId) ?? FormatCatalog.FindById(settings.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output image format is unknown.");
+        // IMG-17: same CanWrite predicate as ValidateAsync (svg/heic/psd excluded).
+        if (!ImageFormatMapper.CanWrite(format.Id))
+            return ProcessingResult.Fail($"The image engine cannot write {format.DisplayName}.");
         var magickFormat = ImageFormatMapper.ToMagick(format.Id);
         if (magickFormat is null) return ProcessingResult.Fail($"The image engine cannot encode {format.DisplayName}.");
 
@@ -394,6 +410,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (settings.CropWidth is > 0 && settings.CropHeight is > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             progress.Report(ProcessingProgress.Percent(0.12, "Cropping…"));
             Crop(image, settings);
             steps.Add("crop");
@@ -407,6 +424,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (settings.ResizeWidth is > 0 || settings.ResizeHeight is > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             progress.Report(ProcessingProgress.Percent(0.25, "Resizing…"));
             ResizeImage(image, settings);
             steps.Add("resize");
@@ -414,6 +432,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (settings.DenoiseStrength > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.35, "Denoising…"));
             var order = (uint)Math.Clamp((int)Math.Round(settings.DenoiseStrength / 20.0), 1, 5);
             image.ReduceNoise(order);
@@ -422,6 +441,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (settings.SharpenAmount > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.45, "Sharpening…"));
             var sigma = Math.Clamp(settings.SharpenAmount / 100.0, 0.1, 3.0);
             image.Sharpen(Math.Clamp(settings.SharpenRadius, 0.1, 5.0), sigma);
@@ -430,6 +450,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (Math.Abs(settings.Brightness - 100) > 0.01 || Math.Abs(settings.Contrast - 100) > 0.01)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.53, "Adjusting brightness and contrast…"));
             image.BrightnessContrast(new Percentage(settings.Brightness - 100), new Percentage(settings.Contrast - 100));
             steps.Add("brightness/contrast");
@@ -437,6 +458,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (Math.Abs(settings.Saturation - 100) > 0.01)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.58, "Adjusting saturation…"));
             image.Modulate(new Percentage(100), new Percentage(Math.Clamp(settings.Saturation, 0, 300)));
             steps.Add("saturation");
@@ -444,6 +466,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (Math.Abs(settings.Exposure) > 0.001)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.62, "Adjusting exposure…"));
             image.Evaluate(Channels.RGB, EvaluateOperator.Multiply, Math.Pow(2, Math.Clamp(settings.Exposure, -5, 5)));
             steps.Add("exposure");
@@ -451,6 +474,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (Math.Abs(settings.Gamma - 1.0) > 0.001)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.66, "Applying gamma…"));
             image.Level(new Percentage(0), new Percentage(100), 1.0 / Math.Clamp(settings.Gamma, 0.1, 5.0));
             steps.Add("gamma");
@@ -458,6 +482,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         if (settings.WatermarkKind != WatermarkKind.None)
         {
+            cancellationToken.ThrowIfCancellationRequested(); // IMG-10: per-step chunk boundary
             progress.Report(ProcessingProgress.Percent(0.72, "Applying watermark…"));
             ApplyWatermark(image, settings);
             steps.Add("watermark");
@@ -473,13 +498,13 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         var hadAlpha = image.HasAlpha && !image.IsOpaque;
         if (hadAlpha && !format.SupportsAlpha)
         {
-            image.BackgroundColor = new MagickColor("#FFFFFF");
+            image.BackgroundColor = new MagickColor(ResolveFlattenColor(settings));
             image.Alpha(AlphaAction.Remove);
             warnings.Add($"{format.DisplayName} cannot store transparency; the image was flattened.");
         }
         else if (!settings.PreserveAlpha)
         {
-            image.BackgroundColor = new MagickColor(settings.BackgroundColor);
+            image.BackgroundColor = new MagickColor(ResolveFlattenColor(settings));
             image.Alpha(AlphaAction.Remove);
         }
 
@@ -506,6 +531,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         var stopwatch = Stopwatch.StartNew();
         var format = FormatCatalog.FindById(request.OutputFormatId) ?? FormatCatalog.FindById(settings.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output image format is unknown.");
+        // IMG-17: same CanWrite predicate as ValidateAsync (svg/heic/psd excluded).
+        if (!ImageFormatMapper.CanWrite(format.Id))
+            return ProcessingResult.Fail($"The image engine cannot write {format.DisplayName}.");
         var magickFormat = ImageFormatMapper.ToMagick(format.Id);
         if (magickFormat is null) return ProcessingResult.Fail($"The image engine cannot encode {format.DisplayName}.");
         if (!format.SupportsMetadata)
@@ -519,8 +547,19 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             RemoveAllMetadata(image);
         else
             ApplyMetadataEdit(image, settings);
+        cancellationToken.ThrowIfCancellationRequested();
+        var warnings = new List<string>();
+        // IMG-14: flatten alpha onto the background colour for formats
+        // that cannot store it (previously metadata writes never flattened).
+        if (image.HasAlpha && !image.IsOpaque && !format.SupportsAlpha)
+        {
+            image.BackgroundColor = new MagickColor(ResolveFlattenColor(settings));
+            image.Alpha(AlphaAction.Remove);
+            warnings.Add($"{format.DisplayName} cannot store transparency; the image was flattened.");
+        }
         ApplyFormatSettings(image, format, settings);
         progress.Report(ProcessingProgress.Percent(0.7, "Writing image…"));
+        cancellationToken.ThrowIfCancellationRequested();
         image.Write(request.TempOutputPath, magickFormat.Value);
         stopwatch.Stop();
 
@@ -528,7 +567,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         if (!verification.IsValid) return ProcessingResult.Fail(verification.Summary, verification.Details);
         progress.Report(ProcessingProgress.Percent(1, "Metadata updated."));
         return ProcessingResult.Ok(request.TempOutputPath, verification.ActualInfo,
-            new FileInfo(request.TempOutputPath).Length, stopwatch.Elapsed, verification);
+            new FileInfo(request.TempOutputPath).Length, stopwatch.Elapsed, verification, warnings);
     }
 
     private async Task<ProcessingResult> ProcessBackgroundRemovalAsync(ProcessingRequest request, ImageToolSettings settings,
@@ -541,6 +580,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         var format = FormatCatalog.FindById(request.OutputFormatId) ?? FormatCatalog.FindById(settings.OutputFormatId);
         if (format is null) return ProcessingResult.Fail("The output image format is unknown.");
+        // IMG-17: same CanWrite predicate as ValidateAsync (svg/heic/psd excluded).
+        if (!ImageFormatMapper.CanWrite(format.Id))
+            return ProcessingResult.Fail($"The image engine cannot write {format.DisplayName}.");
         var magickFormat = ImageFormatMapper.ToMagick(format.Id);
         if (magickFormat is null) return ProcessingResult.Fail($"The image engine cannot encode {format.DisplayName}.");
         if (!format.SupportsAlpha && IsTransparent(settings.BackgroundColor))
@@ -554,6 +596,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             return ProcessingResult.Fail("The image is too large for background removal. Resize it below 80 megapixels first.");
         var width = (int)source.Width;
         var height = (int)source.Height;
+        // IMG-15: pixels are forced to sRGB8 below; capture ICC presence
+        // so CopyProfiles strips rather than verbatim-copies it.
+        var hadIccProfile = source.HasProfile("icc");
         source.ColorSpace = ColorSpace.sRGB;
         source.Depth = 8;
         var bgra = source.ToByteArray(MagickFormat.Bgra);
@@ -561,24 +606,43 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             return ProcessingResult.Fail("The image could not be prepared for inference.");
 
         var warnings = new List<string>();
+        if (!IsBundledBackgroundModel(settings.BackgroundModelId))
+            warnings.Add(UnsupportedBackgroundModelWarning(settings.BackgroundModelId));
         var attempts = GetProviderAttempts(settings.ExecutionProvider);
         var errors = new List<string>();
         byte[]? mask = null;
+        var maskIsFlat = false;
         ExecutionProviderKind actualProvider = ExecutionProviderKind.Cpu;
         var inputSize = 320;
 
         foreach (var provider in attempts)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            BackgroundSessionHolder? holder = null;
             try
             {
                 progress.Report(ProcessingProgress.Percent(0.12, $"Loading segmentation model · {ProviderName(provider)}…"));
-                var session = GetBackgroundSession(provider, out var inputName, out var outputName, out inputSize);
+                // BUG-5: use the provider the session was actually created on.
+                holder = GetBackgroundSession(provider, out var sessionProvider, out var inputName, out var outputName, out inputSize);
+                if (sessionProvider != provider)
+                    warnings.Add($"{ProviderName(provider)} session fell back to {ProviderName(sessionProvider)}.");
+                actualProvider = sessionProvider;
+                var session = holder.Session;
                 var tensorSize = inputSize;
                 progress.Report(ProcessingProgress.Percent(0.22, "Segmenting subject…"));
-                mask = await Task.Run(() => RunSegmentation(session, inputName, outputName, tensorSize, bgra, width, height,
-                    progress, cancellationToken), cancellationToken);
-                actualProvider = provider;
+                // IMG-16: segmentation Runs take the shared inference gate
+                // like every other native inference. (RunSegmentation checks
+                // the token per row; the single native Run cannot stop.)
+                await SharedInferenceGate.WaitAsync(cancellationToken);
+                try
+                {
+                    (mask, maskIsFlat) = await Task.Run(() => RunSegmentation(session, inputName, outputName, tensorSize, bgra, width, height,
+                        progress, cancellationToken), cancellationToken);
+                }
+                finally
+                {
+                    SharedInferenceGate.Release();
+                }
                 break;
             }
             catch (OperationCanceledException)
@@ -589,9 +653,15 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             {
                 _logger.LogWarning(ex, "Background removal with {Provider} failed", provider);
                 errors.Add($"{ProviderName(provider)}: {ex.Message}");
-                ResetBackgroundSession();
+                // BUG-4: evict only this holder; disposal is deferred until
+                // its refcount reaches zero in the finally below.
+                if (holder is not null) RemoveBackgroundSession(holder);
                 if (provider != ExecutionProviderKind.Cpu)
                     warnings.Add($"{ProviderName(provider)} failed: {ex.Message}. Retrying on the CPU.");
+            }
+            finally
+            {
+                holder?.EndUse();
             }
         }
 
@@ -599,11 +669,23 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             return ProcessingResult.Fail("Background removal failed on every available execution provider. " +
                                          string.Join(" | ", errors), string.Join(Environment.NewLine, errors));
 
+        // BUG-8: surface a flat mask as a result warning, not silently.
+        if (maskIsFlat)
+            warnings.Add("The segmentation model returned a flat mask with no subject contrast, so the original transparency was kept instead of producing a blank image. The background may not have been removed.");
+
         progress.Report(ProcessingProgress.Percent(0.86, "Compositing subject…"));
-        for (var i = 0; i < width * height; i++)
+        // IMG-10: chunk the composite by rows so cancellation lands promptly.
+        for (var y = 0; y < height; y++)
         {
-            var existing = bgra[i * 4 + 3];
-            bgra[i * 4 + 3] = (byte)Math.Clamp(existing * mask[i] / 255, 0, 255);
+            if ((y & 1023) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+            var rowOffset = y * width;
+            for (var x = 0; x < width; x++)
+            {
+                var i = rowOffset + x;
+                var existing = bgra[i * 4 + 3];
+                bgra[i * 4 + 3] = (byte)Math.Clamp(existing * mask[i] / 255, 0, 255);
+            }
         }
 
         using var output = new MagickImage(bgra, new PixelReadSettings((uint)width, (uint)height, StorageType.Char, PixelMapping.BGRA))
@@ -611,7 +693,9 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             Depth = 8
         };
         output.HasAlpha = true;
-        CopyProfiles(source, output, settings);
+        if (hadIccProfile)
+            warnings.Add("The source was converted to sRGB 8-bit for inference, so its ICC profile was not copied to the output.");
+        CopyProfiles(source, output, settings, stripIccProfile: true);
         if (!IsTransparent(settings.BackgroundColor))
         {
             output.BackgroundColor = new MagickColor(settings.BackgroundColor);
@@ -621,6 +705,7 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
 
         ApplyFormatSettings(output, format, settings);
         progress.Report(ProcessingProgress.Percent(0.94, "Writing image…"));
+        cancellationToken.ThrowIfCancellationRequested();
         output.Write(request.TempOutputPath, magickFormat.Value);
         stopwatch.Stop();
         if (!File.Exists(request.TempOutputPath) || new FileInfo(request.TempOutputPath).Length == 0)
@@ -635,10 +720,22 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             Issues = verification.Issues.Concat(warnings.Select(w => ValidationIssue.Info("image.background.info", w))).ToList()
         };
         return ProcessingResult.Ok(request.TempOutputPath, verification.ActualInfo,
-            new FileInfo(request.TempOutputPath).Length, stopwatch.Elapsed, finalVerification, warnings);
+            new FileInfo(request.TempOutputPath).Length, stopwatch.Elapsed, finalVerification, warnings)
+            with
+            {
+                // BUG-5: telemetry carries the session's actual provider.
+                RequestedProvider = settings.ExecutionProvider.ToString(),
+                ActualProvider = ProviderName(actualProvider),
+                FallbackReason = settings.ExecutionProvider != ExecutionProviderKind.Auto &&
+                                 actualProvider != settings.ExecutionProvider
+                    ? $"Requested {settings.ExecutionProvider}; inference ran on {ProviderName(actualProvider)}."
+                    : null,
+                ModelId = BundledBackgroundModelId,
+                RuntimeVersion = _runtimeVersion
+            };
     }
 
-    private byte[] RunSegmentation(InferenceSession session, string inputName, string outputName, int tensorSize,
+    private (byte[] Mask, bool IsFlat) RunSegmentation(InferenceSession session, string inputName, string outputName, int tensorSize,
         byte[] sourceBgra, int width, int height, IProgress<ProcessingProgress> progress, CancellationToken cancellationToken)
     {
         var count = 3 * tensorSize * tensorSize;
@@ -683,6 +780,10 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         }
 
         var range = max - min;
+        // BUG-8: a flat output carries no subject contrast. A zero mask
+        // would erase the image to fully transparent, so fall back to an
+        // opaque mask (original alpha preserved); caller warns the user.
+        var isFlat = range < 1e-6f;
         var mask = new byte[width * height];
         for (var y = 0; y < height; y++)
         {
@@ -691,57 +792,55 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
             for (var x = 0; x < width; x++)
             {
                 var sx = Math.Clamp((int)((x + 0.5) * outWidth / width), 0, outWidth - 1);
-                var value = range < 1e-6f ? 0f : (values[sy * outWidth + sx] - min) / range;
+                var value = isFlat ? 1f : (values[sy * outWidth + sx] - min) / range;
                 mask[y * width + x] = (byte)Math.Clamp(value * 255f + 0.5f, 0f, 255f);
             }
         }
 
         progress.Report(ProcessingProgress.Percent(0.82, "Segmentation complete."));
-        return mask;
+        return (mask, isFlat);
     }
 
-    private InferenceSession GetBackgroundSession(ExecutionProviderKind requested, out string inputName,
-        out string outputName, out int inputSize)
+    // BUG-4/BUG-5: sessions are cached by (model, ticks, provider) and the
+    // returned holder is already refcount-acquired (BeginUse under
+    // _sessionLock); the caller must EndUse it in a finally. Creation tries
+    // exactly the requested provider, so actualProvider is the provider the
+    // session was created on; the caller's attempt loop provides the
+    // DirectML -> CPU fallback (with its warning) if creation or run fails.
+    private BackgroundSessionHolder GetBackgroundSession(ExecutionProviderKind requested,
+        out ExecutionProviderKind actualProvider, out string inputName, out string outputName, out int inputSize)
     {
         var modelPath = _backgroundModelPath ?? throw new InvalidOperationException("The background model is not installed.");
         var ticks = File.GetLastWriteTimeUtc(modelPath).Ticks;
+        var key = new BackgroundSessionKey(modelPath, ticks, requested);
         lock (_sessionLock)
         {
-            if (_backgroundSession is not null && _backgroundModelTicks == ticks &&
-                _backgroundInputName is not null && _backgroundOutputName is not null)
+            if (_backgroundSessions.TryGetValue(key, out var existing) && existing.TryBeginUse())
             {
-                inputName = _backgroundInputName;
-                outputName = _backgroundOutputName;
-                inputSize = GetInputSize(_backgroundSession);
-                return _backgroundSession;
+                actualProvider = requested;
+                inputName = existing.InputName;
+                outputName = existing.OutputName;
+                inputSize = GetInputSize(existing.Session);
+                return existing;
             }
 
-            _backgroundSession?.Dispose();
-            _backgroundSession = null;
-            var providers = GetProviderAttempts(requested);
-            Exception? lastError = null;
-            foreach (var provider in providers)
+            // Evict stale holders for the same model+provider (model file
+            // changed); in-use holders dispose when their refcount hits 0.
+            foreach (var oldKey in _backgroundSessions.Keys.Where(k => k.Provider == requested &&
+                         string.Equals(k.Path, modelPath, StringComparison.OrdinalIgnoreCase) && k != key).ToList())
             {
-                try
-                {
-                    var session = CreateSession(modelPath, provider, out var input, out var output);
-                    _backgroundSession = session;
-                    _backgroundInputName = input;
-                    _backgroundOutputName = output;
-                    _backgroundModelTicks = ticks;
-                    inputName = input;
-                    outputName = output;
-                    inputSize = GetInputSize(session);
-                    return session;
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                    _logger.LogWarning(ex, "Could not create segmentation session with {Provider}", provider);
-                }
+                if (_backgroundSessions.TryRemove(oldKey, out var old)) old.RequestDispose();
             }
 
-            throw new InvalidOperationException("The background-removal model could not be loaded.", lastError);
+            var session = CreateSession(modelPath, requested, out var input, out var output);
+            var holder = new BackgroundSessionHolder(key, session, input, output);
+            _backgroundSessions[key] = holder;
+            holder.BeginUse();
+            actualProvider = requested;
+            inputName = input;
+            outputName = output;
+            inputSize = GetInputSize(session);
+            return holder;
         }
     }
 
@@ -798,15 +897,16 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         return Math.Clamp(size, 64, 2048);
     }
 
-    private void ResetBackgroundSession()
+    private void RemoveBackgroundSession(BackgroundSessionHolder holder)
     {
         lock (_sessionLock)
         {
-            _backgroundSession?.Dispose();
-            _backgroundSession = null;
-            _backgroundInputName = null;
-            _backgroundOutputName = null;
-            _backgroundModelTicks = 0;
+            // Remove only if this holder is still the cached one for its key,
+            // then defer disposal until any in-flight use finishes.
+            if (_backgroundSessions.TryGetValue(holder.Key, out var cached) &&
+                ReferenceEquals(cached, holder))
+                _backgroundSessions.TryRemove(holder.Key, out _);
+            holder.RequestDispose();
         }
     }
 
@@ -817,6 +917,18 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         _ when _directMlAvailable => [ExecutionProviderKind.DirectML, ExecutionProviderKind.Cpu],
         _ => [ExecutionProviderKind.Cpu]
     };
+
+    private static bool IsBundledBackgroundModel(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId)) return true;
+        var value = modelId.Trim();
+        return string.Equals(value, BundledBackgroundModelId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(value, BundledBackgroundModelId + ".onnx", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string UnsupportedBackgroundModelWarning(string? modelId) =>
+        $"Background model '{modelId}' is not a background-removal (segmentation) model; " +
+        $"the bundled {BundledBackgroundModelId} model was used instead.";
 
     private string? ResolveBackgroundModelPath()
     {
@@ -837,8 +949,16 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
     {
         var x = Math.Max(0, settings.CropX ?? 0);
         var y = Math.Max(0, settings.CropY ?? 0);
-        var width = Math.Min((uint)settings.CropWidth!.Value, image.Width - (uint)x);
-        var height = Math.Min((uint)settings.CropHeight!.Value, image.Height - (uint)y);
+        // IMG-19: signed (long) arithmetic - image.Width - (uint)x wrapped
+        // in uint when x > width, defeating the zero-size guard. Negative
+        // availability now correctly means "outside the image", matching
+        // ExpectedDimensions' clamped int math.
+        var availableWidth = (long)image.Width - x;
+        var availableHeight = (long)image.Height - y;
+        if (availableWidth <= 0 || availableHeight <= 0)
+            throw new InvalidOperationException("The crop rectangle lies outside the image.");
+        var width = (uint)Math.Min((long)settings.CropWidth!.Value, availableWidth);
+        var height = (uint)Math.Min((long)settings.CropHeight!.Value, availableHeight);
         if (width == 0 || height == 0)
             throw new InvalidOperationException("The crop rectangle lies outside the image.");
         image.Crop(new MagickGeometry(x, y, width, height));
@@ -1047,9 +1167,16 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         }
     }
 
-    private static void CopyProfiles(MagickImage source, MagickImage target, ImageToolSettings settings)
+    // IMG-15: with pixels forced to sRGB8, strip the ICC profile instead
+    // of copying the (now wrong) source profile onto the output.
+    private static void CopyProfiles(MagickImage source, MagickImage target, ImageToolSettings settings,
+        bool stripIccProfile = false)
     {
-        if (settings.PreserveIccProfile)
+        if (stripIccProfile)
+        {
+            try { target.RemoveProfile("icc"); } catch { }
+        }
+        else if (settings.PreserveIccProfile)
         {
             try
             {
@@ -1102,16 +1229,53 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         }
     }
 
-    private static (int Width, int Height)? ExpectedDimensions(ImageToolSettings settings, MediaInfo? input)
+    // IMG-12: input geometry for verification - InputInfo when present,
+    // otherwise a header ping of the actual input file (orientation-swapped
+    // like the inspector, since Process paths AutoOrient).
+    private static (int Width, int Height)? ResolveVerifyInputDimensions(ProcessingRequest request)
     {
-        if (settings.Tool != ImageToolOperation.BatchEdit || input is not { Width: > 0, Height: > 0 } info)
+        if (request.InputInfo is { Width: > 0, Height: > 0 } info)
+            return (info.Width.Value, info.Height.Value);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(request.InputPath) && File.Exists(request.InputPath))
+            {
+                var ping = new MagickImageInfo(request.InputPath);
+                if (ping.Width > 0 && ping.Height > 0)
+                {
+                    var width = (int)ping.Width;
+                    var height = (int)ping.Height;
+                    if (ping.Orientation is Orientation.LeftTop or Orientation.RightTop
+                        or Orientation.RightBottom or Orientation.LeftBottom)
+                        (width, height) = (height, width);
+                    return (width, height);
+                }
+            }
+        }
+        catch
+        {
+            // No geometry: dimension verification is skipped.
+        }
+        return null;
+    }
+
+    private static (int Width, int Height)? ExpectedDimensions(ImageToolSettings settings, (int Width, int Height)? inputDimensions)
+    {
+        if (inputDimensions is not { } input)
             return null;
-        var width = info.Width.Value;
-        var height = info.Height.Value;
+        var width = input.Width;
+        var height = input.Height;
+        // Non-BatchEdit tools preserve dimensions; BatchEdit transforms below.
+        if (settings.Tool != ImageToolOperation.BatchEdit)
+            return (width, height);
         if (settings.CropWidth is > 0 && settings.CropHeight is > 0)
         {
-            width = Math.Min(settings.CropWidth.Value, width);
-            height = Math.Min(settings.CropHeight.Value, height);
+            // BUG-6: mirror Crop(), which clamps to the area actually
+            // available after the CropX/CropY offset is subtracted.
+            var cropX = Math.Max(0, settings.CropX ?? 0);
+            var cropY = Math.Max(0, settings.CropY ?? 0);
+            width = Math.Min(settings.CropWidth.Value, Math.Max(0, width - cropX));
+            height = Math.Min(settings.CropHeight.Value, Math.Max(0, height - cropY));
         }
         else if (!string.IsNullOrWhiteSpace(settings.CropAspectRatio))
         {
@@ -1158,10 +1322,31 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         return (width, height);
     }
 
-    private static bool IsTransparent(string? color) =>
-        string.IsNullOrWhiteSpace(color) ||
-        color.Equals("transparent", StringComparison.OrdinalIgnoreCase) ||
-        color.Equals("none", StringComparison.OrdinalIgnoreCase);
+    // IMG-14: also recognise 8-digit #AARRGGBB with a zero alpha byte
+    // (e.g. #00000000 transparent black) as transparent.
+    private static bool IsTransparent(string? color)
+    {
+        if (string.IsNullOrWhiteSpace(color)
+            || color.Equals("transparent", StringComparison.OrdinalIgnoreCase)
+            || color.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (color.Length != 9 || color[0] != '#')
+            return false;
+        if (!color.AsSpan(1, 2).Equals("00", StringComparison.OrdinalIgnoreCase))
+            return false;
+        foreach (var c in color.AsSpan(1, 8))
+        {
+            if (!Uri.IsHexDigit(c))
+                return false;
+        }
+        return true;
+    }
+
+    // Flatten colour for formats without alpha: the user's background
+    // colour, or white when that colour is itself transparent
+    // (#00000000 would otherwise flatten onto transparent black).
+    private static string ResolveFlattenColor(ImageToolSettings settings) =>
+        IsTransparent(settings.BackgroundColor) ? "#FFFFFF" : settings.BackgroundColor;
 
     private static string ProviderName(ExecutionProviderKind provider) =>
         provider == ExecutionProviderKind.DirectML ? "DirectML (GPU)" : "CPU";
@@ -1184,12 +1369,81 @@ public sealed class ImageToolsEngine : IProcessingEngine, IDisposable
         return message.Trim();
     }
 
+    private readonly record struct BackgroundSessionKey(string Path, long Ticks, ExecutionProviderKind Provider);
+
+    // BUG-4: refcounted session holder, mirroring UpscalingEngine.SessionHolder.
+    // BeginUse/EndUse are a matched increment/decrement pair; disposal is
+    // deferred until the last user releases the holder after RequestDispose.
+    private sealed class BackgroundSessionHolder : IDisposable
+    {
+        private readonly object _sync = new();
+        private int _useCount;
+        private bool _disposeRequested;
+        private bool _disposed;
+
+        public BackgroundSessionHolder(BackgroundSessionKey key, InferenceSession session, string inputName, string outputName)
+        {
+            Key = key;
+            Session = session;
+            InputName = inputName;
+            OutputName = outputName;
+        }
+
+        public BackgroundSessionKey Key { get; }
+        public InferenceSession Session { get; }
+        public string InputName { get; }
+        public string OutputName { get; }
+
+        public bool TryBeginUse()
+        {
+            lock (_sync)
+            {
+                if (_disposed || _disposeRequested) return false;
+                _useCount++;
+                return true;
+            }
+        }
+
+        public void BeginUse()
+        {
+            if (!TryBeginUse())
+                throw new InvalidOperationException("The background session is being disposed.");
+        }
+
+        public void EndUse()
+        {
+            bool dispose;
+            lock (_sync)
+            {
+                _useCount--;
+                dispose = _useCount == 0 && _disposeRequested && !_disposed;
+                if (dispose) _disposed = true;
+            }
+            if (dispose) Session.Dispose();
+        }
+
+        public void RequestDispose()
+        {
+            bool dispose;
+            lock (_sync)
+            {
+                _disposeRequested = true;
+                dispose = _useCount == 0 && !_disposed;
+                if (dispose) _disposed = true;
+            }
+            if (dispose) Session.Dispose();
+        }
+
+        public void Dispose() => RequestDispose();
+    }
+
     public void Dispose()
     {
         lock (_sessionLock)
         {
-            _backgroundSession?.Dispose();
-            _backgroundSession = null;
+            foreach (var holder in _backgroundSessions.Values.ToList())
+                holder.RequestDispose();
+            _backgroundSessions.Clear();
         }
     }
 }

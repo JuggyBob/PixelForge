@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Dispatching;
+using PixelForge.Application.Models;
 using PixelForge.Domain;
 using PixelForge.Domain.Capabilities;
 using PixelForge.Domain.Interfaces;
@@ -25,7 +26,8 @@ public enum SettingsSection
     Processing,
     Storage,
     Diagnostics,
-    About
+    About,
+    AiImages
 }
 
 public sealed record SettingsSectionOption(SettingsSection Value, string Label, string Glyph)
@@ -63,8 +65,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly INavigationService _navigation;
     private readonly IModelPanelService _modelPanel;
     private readonly IAppLogger _logger;
+    private readonly IGpuMemoryService _gpuMemory;
+    private readonly ISdCppRuntimeManager _sdRuntimes;
+    private readonly ISdCppRuntimeUpdateService _sdRuntimeUpdates;
+    private readonly ISdImageModelManager _sdModels;
     private readonly DispatcherQueue _dispatcher;
     private CancellationTokenSource? _saveCts;
+    private int _saveGeneration;
     private Task? _diagnosticsTask;
     private DateTimeOffset _diagnosticsLoadedAt;
     private SystemDiagnostics? _lastDiagnostics;
@@ -80,7 +87,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         IFilePickerService filePicker, IDialogService dialogs, INotificationService notifications,
         IHistoryRepository history, IDiagnosticsService diagnostics, ICapabilityRegistry registry,
         IModelManager models, IOcrModelManager ocrModels, IUpdateService updates, IThumbnailService thumbnails,
-        INavigationService navigation, IModelPanelService modelPanel, IAppLogger logger)
+        INavigationService navigation, IModelPanelService modelPanel, IAppLogger logger,
+        IGpuMemoryService gpuMemory, ISdCppRuntimeManager sdRuntimes,
+        ISdCppRuntimeUpdateService sdRuntimeUpdates, ISdImageModelManager sdModels)
     {
         _settings = settings;
         _theme = theme;
@@ -98,6 +107,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _navigation = navigation;
         _modelPanel = modelPanel;
         _logger = logger;
+        _gpuMemory = gpuMemory;
+        _sdRuntimes = sdRuntimes;
+        _sdRuntimeUpdates = sdRuntimeUpdates;
+        _sdModels = sdModels;
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         _loading = true;
         Sections =
@@ -106,6 +119,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             new(SettingsSection.Converter, "Converter", "\uE8AB"),
             new(SettingsSection.Ocr, "OCR", "\uE8A5"),
             new(SettingsSection.Upscaler, "Upscaler", "\uE71E"),
+            new(SettingsSection.AiImages, "AI Images", "\uE945"),
             new(SettingsSection.Processing, "Processing", "\uE9D9"),
             new(SettingsSection.Storage, "Storage", "\uE8B7"),
             new(SettingsSection.Diagnostics, "Diagnostics", "\uE9D2"),
@@ -116,6 +130,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         LoadFromSettings();
         _loading = false;
         _models.ModelsChanged += OnModelsChanged;
+        _sdRuntimes.RuntimesChanged += OnSdRuntimesChanged;
     }
 
     public IReadOnlyList<SettingsSectionOption> Sections { get; }
@@ -173,6 +188,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         new(ExecutionProviderKind.Auto, "Automatic"), new(ExecutionProviderKind.Cpu, "CPU"),
         new(ExecutionProviderKind.DirectML, "DirectML (GPU)"), new(ExecutionProviderKind.Vulkan, "Vulkan (NCNN)")
     ];
+    public ObservableCollection<Option<string>> SdRuntimeBackendOptions { get; } =
+    [
+        new("Auto", "Automatic"), new("CUDA", "CUDA"), new("Vulkan", "Vulkan"),
+        new("ROCm", "ROCm"), new("CPU", "CPU")
+    ];
     public ObservableCollection<CollisionOption> CollisionOptions { get; } =
     [
         new(CollisionPolicy.UniqueName, "Add unique number", "Never replace existing files."),
@@ -203,7 +223,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _confirmOverwrite = true;
     [ObservableProperty] private bool _rememberLastPage = true;
     [ObservableProperty] private bool _openOutputAfterJob;
-    [ObservableProperty] private string _saveStatus = "Settings are saved locally";
+    [ObservableProperty] private string _saveStatus = Loc.T("Settings are saved locally");
 
     [ObservableProperty] private OcrModelDescriptor? _selectedOcrModel;
     [ObservableProperty] private Option<ExecutionProviderKind> _selectedOcrProvider = new(ExecutionProviderKind.Auto, "Automatic (DirectML for PP-OCR, Vulkan for advanced OCR)");
@@ -237,6 +257,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _upscaleOutputDirectory = "";
     [ObservableProperty] private string _modelStatusText = "";
 
+    [ObservableProperty] private Option<string> _selectedSdRuntimeBackend = new("Auto", "Automatic");
+    [ObservableProperty] private string _sdModelDirectory = "";
+    [ObservableProperty] private string _sdDefaultOutputDirectory = "";
+    [ObservableProperty] private bool _hideGeneratedFiles;
+    [ObservableProperty] private bool _checkRuntimeUpdates = true;
+    [ObservableProperty] private string _sdRuntimeStatusText = "";
+    [ObservableProperty] private string _sdRuntimeVersionText = "";
+    [ObservableProperty] private bool _sdRuntimeDownloadIsBusy;
+
     [ObservableProperty] private bool _videoEnableSuperResolution = true;
     [ObservableProperty] private ModelDescriptor? _selectedVideoModel;
     [ObservableProperty] private bool _videoEnableInterpolation;
@@ -269,7 +298,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _codecSummary = "";
     [ObservableProperty] private string _aboutVersion = "";
     [ObservableProperty] private string _updateCurrentVersion = "";
-    [ObservableProperty] private string _updateStatus = "Check for updates manually, or enable automatic checks.";
+    [ObservableProperty] private string _updateStatus = Loc.T("Check for updates manually, or enable automatic checks.");
     [ObservableProperty] private bool _checkForUpdatesOnStartup;
     [ObservableProperty] private bool _isUpdateChecking;
     [ObservableProperty] private bool _isUpdateAvailable;
@@ -287,6 +316,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public bool IsStorage => SelectedSection?.Value == SettingsSection.Storage;
     public bool IsDiagnostics => SelectedSection?.Value == SettingsSection.Diagnostics;
     public bool IsAbout => SelectedSection?.Value == SettingsSection.About;
+    public bool IsAiImages => SelectedSection?.Value == SettingsSection.AiImages;
+    public string SdRuntimeBackendPreference => SelectedSdRuntimeBackend?.Value ?? "Auto";
     public string FontPreview => "PixelForge — convert, transcode and upscale locally. 0123456789";
     public string LogsPath => _paths.LogsDirectory;
     public string NoticesPath => Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.md");
@@ -314,6 +345,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         foreach (var option in VideoFrameRates) option.RefreshLocalization();
         foreach (var option in Algorithms) option.RefreshLocalization();
         foreach (var option in UpscaleMethods) option.RefreshLocalization();
+        foreach (var option in SdRuntimeBackendOptions) option.RefreshLocalization();
         foreach (var option in UpscaleFormats) option.RefreshLocalization();
         foreach (var provider in Providers) provider.RefreshLocalization();
         SelectedTheme.RefreshLocalization();
@@ -324,7 +356,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (SelectedUpscaleAlgorithm is { } algorithm) algorithm.RefreshLocalization();
         if (SelectedProviderKind is { } providerKind) providerKind.RefreshLocalization();
         if (SelectedUpscaleScale is { } upscaleScale) upscaleScale.RefreshLocalization();
+        SelectedSdRuntimeBackend?.RefreshLocalization();
 
+        UpdateSdRuntimeStatus();
         UpdateOcrStatus();
         UpdateModelStatus();
         UpdateVideoModelStatus();
@@ -335,6 +369,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(UpdateStatus));
         OnPropertyChanged(nameof(UpdateDownloadLabel));
         OnPropertyChanged(nameof(OcrProviderStatus));
+        OnPropertyChanged(nameof(SdRuntimeBackendPreference));
+        OnPropertyChanged(nameof(SdRuntimeStatusText));
+        OnPropertyChanged(nameof(SdRuntimeVersionText));
         OnPropertyChanged(nameof(ModelStatusText));
         OnPropertyChanged(nameof(VideoModelStatus));
         OnPropertyChanged(nameof(VideoInterpolationStatus));
@@ -355,6 +392,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 LoadOcrModels();
                 LoadFromSettings();
             }
+            catch
+            {
+                // Rethrown so the page keeps showing its error dialog; reset
+                // _initialized so the next visit retries a full
+                // initialization instead of this cached branch half-loaded.
+                _initialized = false;
+                throw;
+            }
             finally
             {
                 _loading = false;
@@ -367,7 +412,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _initialized = true;
         _loading = true;
         try
         {
@@ -387,9 +431,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             UpdateCurrentVersion = _updates.CurrentVersion;
             if (SelectedSection?.Value == SettingsSection.Diagnostics)
                 await RefreshDiagnosticsAsync();
+            // Only mark initialized after the full load succeeded. On
+            // failure _initialized stays false (see catch), so the next
+            // visit retries the full initialization instead of taking
+            // the cached branch half-initialized.
+            _initialized = true;
         }
         catch (Exception ex)
         {
+            _initialized = false;
             _logger.LogError(ex, "Settings initialization failed");
         }
         finally
@@ -444,6 +494,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         ModelDirectory = u.ModelDirectory;
         UpscaleOutputDirectory = u.DefaultOutputDirectory;
 
+        var sd = _settings.Settings.StableDiffusion;
+        SelectedSdRuntimeBackend = SdRuntimeBackendOptions.FirstOrDefault(o =>
+            string.Equals(o.Value, sd.RuntimeBackendPreference, StringComparison.OrdinalIgnoreCase))
+            ?? SdRuntimeBackendOptions[0];
+        SdModelDirectory = sd.ModelDirectory;
+        SdDefaultOutputDirectory = sd.DefaultOutputDirectory;
+        HideGeneratedFiles = sd.HideGeneratedFiles;
+        CheckRuntimeUpdates = sd.CheckRuntimeUpdates;
+        UpdateSdRuntimeStatus();
+
         var v = _settings.Settings.VideoUpscaler;
         VideoEnableSuperResolution = v.EnableSuperResolution;
         VideoEnableInterpolation = v.EnableInterpolation;
@@ -473,6 +533,22 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SaveJobHistory = s.SaveJobHistory;
 
         CheckForUpdatesOnStartup = _settings.Settings.Updates.CheckOnStartup;
+
+        // LoadFromSettings runs after LoadFormats/LoadModels/LoadOcrModels
+        // rebuilt (cleared) their collections and may reassign equal record
+        // selections above (e.g. the video models); re-raise so no picker
+        // is left blank by a suppressed equal-value assignment.
+        OnPropertyChanged(nameof(SelectedFont));
+        OnPropertyChanged(nameof(SelectedMonoFont));
+        OnPropertyChanged(nameof(SelectedImageFormat));
+        OnPropertyChanged(nameof(SelectedAudioFormat));
+        OnPropertyChanged(nameof(SelectedVideoFormat));
+        OnPropertyChanged(nameof(SelectedVideoCodec));
+        OnPropertyChanged(nameof(SelectedUpscaleFormat));
+        OnPropertyChanged(nameof(SelectedUpscaleModel));
+        OnPropertyChanged(nameof(SelectedVideoModel));
+        OnPropertyChanged(nameof(SelectedVideoInterpolationModel));
+        OnPropertyChanged(nameof(SelectedOcrModel));
     }
 
     private void LoadFormats()
@@ -492,6 +568,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedAudioFormat = AudioFormats.FirstOrDefault(f => f.Id == _settings.Settings.Converter.AudioFormatId) ?? AudioFormats.FirstOrDefault();
         SelectedVideoFormat = VideoFormats.FirstOrDefault(f => f.Id == _settings.Settings.Converter.VideoContainerId) ?? VideoFormats.FirstOrDefault();
         SelectedUpscaleFormat = UpscaleFormats.FirstOrDefault(f => f.Id == _settings.Settings.Upscaler.OutputFormatId) ?? UpscaleFormats[0];
+        // These collections were cleared and rebuilt above (UpscaleFormats
+        // holds records): an equal reselection suppresses the toolkit
+        // notification while Clear() already nulled the ComboBox selection.
+        OnPropertyChanged(nameof(SelectedImageFormat));
+        OnPropertyChanged(nameof(SelectedAudioFormat));
+        OnPropertyChanged(nameof(SelectedVideoFormat));
+        OnPropertyChanged(nameof(SelectedUpscaleFormat));
         LoadVideoCodecs();
     }
 
@@ -505,6 +588,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 VideoCodecs.Add(new CodecChoice(codec.Id, codec.DisplayName));
         }
         SelectedVideoCodec = VideoCodecs.FirstOrDefault(c => c.Id == previous) ?? VideoCodecs.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedVideoCodec));
     }
 
     private void LoadModels()
@@ -531,6 +615,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedVideoModel = VideoModels.FirstOrDefault(m => m.Id == previousVideo) ?? VideoModels.FirstOrDefault();
         SelectedVideoInterpolationModel = VideoInterpolationModels.FirstOrDefault(m => m.Id == previousInterpolation)
                                           ?? VideoInterpolationModels.FirstOrDefault();
+        // ModelDescriptor is a record and the collections were cleared:
+        // force re-notification so the ComboBoxes re-select (see above).
+        OnPropertyChanged(nameof(SelectedUpscaleModel));
+        OnPropertyChanged(nameof(SelectedVideoModel));
+        OnPropertyChanged(nameof(SelectedVideoInterpolationModel));
         UpdateModelStatus();
         UpdateVideoModelStatus();
     }
@@ -544,6 +633,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedOcrModel = OcrModels.FirstOrDefault(m => m.Id == previous)
                            ?? OcrModels.FirstOrDefault(m => m.Id == "ppocrv6-small")
                            ?? OcrModels.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedOcrModel));
         UpdateOcrStatus();
     }
 
@@ -603,6 +693,41 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ? Loc.F("{0} · installed · {1} MB", SelectedUpscaleModel.Name,
                 (installed.ActualSizeBytes / 1024d / 1024).ToString("0.0"))
             : Loc.F("{0} · not installed", SelectedUpscaleModel.Name);
+    }
+
+    private void UpdateSdRuntimeStatus()
+    {
+        try
+        {
+            var installed = _sdRuntimes.GetInstalled();
+            if (installed is null)
+            {
+                SdRuntimeStatusText = LocalizationService.T("No AI Images runtime is installed.");
+                SdRuntimeVersionText = LocalizationService.T("Not downloaded");
+            }
+            else
+            {
+                SdRuntimeStatusText = LocalizationService.F("{0} installed", installed.Descriptor.Name);
+                SdRuntimeVersionText = installed.Descriptor.Version;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("AI Images runtime status lookup failed: {Message}", ex.Message);
+            SdRuntimeStatusText = LocalizationService.T("AI Images runtime status is unavailable.");
+            SdRuntimeVersionText = "";
+        }
+    }
+
+    private void OnSdRuntimesChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        if (!_dispatcher.HasThreadAccess)
+        {
+            _dispatcher.TryEnqueue(() => OnSdRuntimesChanged(sender, e));
+            return;
+        }
+        UpdateSdRuntimeStatus();
     }
 
     private void OnModelsChanged(object? sender, EventArgs e)
@@ -742,7 +867,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (!IsValidHex(hex)) return;
         AccentHex = hex;
         await SaveNowAsync();
-        _notifications.Notify("Accent updated", "The accent colour was applied across the app.", NotificationSeverity.Success);
+        _notifications.Notify(Loc.T("Accent updated"), Loc.T("The accent colour was applied across the app."), NotificationSeverity.Success);
     }
 
     [RelayCommand]
@@ -750,11 +875,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (!IsValidHex(AccentHex))
         {
-            await _dialogs.ShowMessageAsync("Invalid colour", "Enter a HEX colour such as #D2693A or #FFD2693A.");
+            await _dialogs.ShowMessageAsync(Loc.T("Invalid colour"), Loc.T("Enter a HEX colour such as #D2693A or #FFD2693A."));
             return;
         }
         await SaveNowAsync();
-        _notifications.Notify("Accent updated", AccentHex, NotificationSeverity.Success);
+        _notifications.Notify(Loc.T("Accent updated"), AccentHex, NotificationSeverity.Success);
     }
 
     [RelayCommand]
@@ -824,9 +949,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var folder = await _filePicker.PickFolderAsync(ModelDirectory);
         if (string.IsNullOrWhiteSpace(folder)) return;
-        if (await _dialogs.ConfirmAsync("Change model storage folder?",
-                "Existing models are not moved automatically. You can re-download them into the new folder.",
-                "Change folder", "Cancel"))
+        if (await _dialogs.ConfirmAsync(Loc.T("Change model storage folder?"),
+                Loc.T("Existing models are not moved automatically. You can re-download them into the new folder."),
+                Loc.T("Change folder"), Loc.T("Cancel")))
         {
             await _models.SetModelDirectoryAsync(folder);
             ModelDirectory = folder;
@@ -839,6 +964,161 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var folder = await _filePicker.PickFolderAsync(TempDirectory);
         if (!string.IsNullOrWhiteSpace(folder)) { TempDirectory = folder; await SaveNowAsync(); }
+    }
+
+    [RelayCommand]
+    private async Task ChooseSdModelFolderAsync()
+    {
+        var folder = await _filePicker.PickFolderAsync(SdModelDirectory);
+        if (string.IsNullOrWhiteSpace(folder)) return;
+        await _sdModels.SetModelDirectoryAsync(folder);
+        SdModelDirectory = folder;
+        ApplyAndSave();
+        await SaveNowAsync();
+    }
+
+    [RelayCommand]
+    private async Task ChooseSdDefaultOutputAsync()
+    {
+        var folder = await _filePicker.PickFolderAsync(SdDefaultOutputDirectory);
+        if (!string.IsNullOrWhiteSpace(folder)) { SdDefaultOutputDirectory = folder; await SaveNowAsync(); }
+    }
+
+    [RelayCommand]
+    private async Task DownloadSdRuntimeAsync()
+    {
+        if (SdRuntimeDownloadIsBusy) return;
+        SdRuntimeDownloadIsBusy = true;
+        SdRuntimeStatusText = LocalizationService.T("Downloading AI Images runtime\u2026");
+        try
+        {
+            SdCppRuntimeDownloadResult result;
+            SdCppRuntimeDescriptor? updateDescriptor = null;
+            try
+            {
+                var info = await _sdRuntimeUpdates.CheckAsync();
+                if (info is not null && _sdRuntimeUpdates is SdCppRuntimeUpdateService concrete)
+                    updateDescriptor = concrete.ToDescriptor(info);
+            }
+            catch
+            {
+                updateDescriptor = null;
+            }
+
+            if (updateDescriptor is not null)
+            {
+                result = await _sdRuntimes.DownloadAsync(updateDescriptor);
+            }
+            else
+            {
+                var preferredId = await ResolvePreferredSdRuntimeIdAsync();
+                if (string.IsNullOrWhiteSpace(preferredId))
+                {
+                    UpdateSdRuntimeStatus();
+                    SdRuntimeStatusText = LocalizationService.T("No compatible AI Images runtime is available for this device.");
+                    return;
+                }
+                result = await _sdRuntimes.DownloadAsync(preferredId);
+            }
+
+            if (result.Success)
+            {
+                if (updateDescriptor is not null)
+                {
+                    var tag = result.Runtime?.Descriptor.Version ?? updateDescriptor.Version;
+                    await _settings.UpdateAsync(s => s.StableDiffusion.LastNotifiedSdRuntimeTag = tag);
+                }
+                UpdateSdRuntimeStatus();
+                SdRuntimeStatusText = LocalizationService.T("AI Images runtime installed");
+            }
+            else
+            {
+                var error = result.Error ?? LocalizationService.T("The download could not be completed.");
+                UpdateSdRuntimeStatus();
+                SdRuntimeStatusText = LocalizationService.F("AI Images runtime download failed: {0}", error);
+                _notifications.Notify(Loc.T("AI Images runtime download failed"), error, NotificationSeverity.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("AI Images runtime download failed: {Message}", ex.Message);
+            UpdateSdRuntimeStatus();
+            SdRuntimeStatusText = LocalizationService.F("AI Images runtime download failed: {0}", ex.Message);
+            _notifications.Notify(Loc.T("AI Images runtime download failed"), ex.Message, NotificationSeverity.Warning);
+        }
+        finally
+        {
+            SdRuntimeDownloadIsBusy = false;
+        }
+    }
+
+    private async Task<string?> ResolvePreferredSdRuntimeIdAsync()
+    {
+        var preference = SelectedSdRuntimeBackend?.Value ?? "Auto";
+        var available = _sdRuntimes.AvailableRuntimes.Select(d => d.Id).ToList();
+        if (!string.Equals(preference, "Auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var token = GpuBackendSelector.ToBackendToken(preference);
+            return token is null ? preference : $"sd-cpp-{token}";
+        }
+
+        string? vendor = null;
+        try
+        {
+            vendor = (await _gpuMemory.GetAsync()).Vendor;
+        }
+        catch
+        {
+            vendor = null;
+        }
+
+        var preferred = GpuBackendSelector.SelectPreferred(vendor, preference, available);
+        if (preferred is not null) return preferred;
+        if (available.Count == 0)
+        {
+            var token = GpuBackendSelector.NormalizeVendor(vendor) switch
+            {
+                "NVIDIA" => GpuBackendSelector.Cuda12Token,
+                "AMD" => GpuBackendSelector.VulkanToken,
+                "Intel" => GpuBackendSelector.VulkanToken,
+                _ => GpuBackendSelector.CpuToken
+            };
+            return $"sd-cpp-{token}";
+        }
+        return null;
+    }
+
+    [RelayCommand]
+    private async Task RemoveSdRuntimeAsync()
+    {
+        if (SdRuntimeDownloadIsBusy) return;
+        var installed = _sdRuntimes.GetInstalled();
+        if (installed is null)
+        {
+            UpdateSdRuntimeStatus();
+            return;
+        }
+        if (!await _dialogs.ConfirmAsync(Loc.T("Remove AI Images runtime?"),
+                Loc.T("The stable-diffusion.cpp runtime will be removed. You can download it again at any time."),
+                Loc.T("Remove"), Loc.T("Cancel")))
+            return;
+        SdRuntimeDownloadIsBusy = true;
+        try
+        {
+            await _sdRuntimes.RemoveAsync(installed.Descriptor.Id);
+            UpdateSdRuntimeStatus();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("AI Images runtime removal failed: {Message}", ex.Message);
+            UpdateSdRuntimeStatus();
+            SdRuntimeStatusText = LocalizationService.F("AI Images runtime removal failed: {0}", ex.Message);
+            _notifications.Notify(Loc.T("AI Images runtime removal failed"), ex.Message, NotificationSeverity.Warning);
+        }
+        finally
+        {
+            SdRuntimeDownloadIsBusy = false;
+        }
     }
 
     [RelayCommand]
@@ -871,7 +1151,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            _ = _dialogs.ShowErrorAsync("Could not open the folder", ex.Message);
+            _ = _dialogs.ShowErrorAsync(Loc.T("Could not open the folder"), ex.Message);
         }
     }
 
@@ -883,16 +1163,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             if (Directory.Exists(path))
             {
-                await _dialogs.ShowErrorAsync("Cannot open third-party notices",
-                    $"A folder named THIRD-PARTY-NOTICES.md exists at:\n{path}\n\n" +
-                    "PixelForge will not delete or overwrite it. Rename the folder or reinstall the application to restore the notices document.");
+                await _dialogs.ShowErrorAsync(Loc.T("Cannot open third-party notices"),
+                    Loc.F("A folder named THIRD-PARTY-NOTICES.md exists at:\n{0}\n\nPixelForge will not delete or overwrite it. Rename the folder or reinstall the application to restore the notices document.", path));
                 return;
             }
 
             if (!File.Exists(path))
             {
-                await _dialogs.ShowErrorAsync("Third-party notices are missing",
-                    $"The notices document was not found at:\n{path}\n\nReinstall or repair PixelForge to restore it.");
+                await _dialogs.ShowErrorAsync(Loc.T("Third-party notices are missing"),
+                    Loc.F("The notices document was not found at:\n{0}\n\nReinstall or repair PixelForge to restore it.", path));
                 return;
             }
 
@@ -905,26 +1184,26 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning("Could not open third-party notices: {Message}", ex.Message);
-            await _dialogs.ShowErrorAsync("Cannot open third-party notices",
-                $"{ex.Message}\n\nThe document is located at:\n{path}");
+            await _dialogs.ShowErrorAsync(Loc.T("Cannot open third-party notices"),
+                Loc.F("{0}\n\nThe document is located at:\n{1}", ex.Message, path));
         }
     }
 
     [RelayCommand]
     private async Task ClearHistoryAsync()
     {
-        if (!await _dialogs.ConfirmAsync("Clear operation history?",
-                "Delete all history rows from the local database? Your media files are not touched.",
-                "Clear history", "Cancel", destructive: true)) return;
+        if (!await _dialogs.ConfirmAsync(Loc.T("Clear operation history?"),
+                Loc.T("Delete all history rows from the local database? Your media files are not touched."),
+                Loc.T("Clear history"), Loc.T("Cancel"), destructive: true)) return;
         await _history.ClearAsync();
-        await _dialogs.ShowMessageAsync("History cleared", "Operation history has been removed.");
+        await _dialogs.ShowMessageAsync(Loc.T("History cleared"), Loc.T("Operation history has been removed."));
     }
 
     [RelayCommand]
     private async Task ClearThumbnailCacheAsync()
     {
         await _thumbnails.ClearCacheAsync();
-        await _dialogs.ShowMessageAsync("Cache cleared", "Cached thumbnails have been removed.");
+        await _dialogs.ShowMessageAsync(Loc.T("Cache cleared"), Loc.T("Cached thumbnails have been removed."));
     }
 
     [RelayCommand]
@@ -937,21 +1216,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             if (!string.Equals(target, appTemp, StringComparison.OrdinalIgnoreCase) &&
                 !target.StartsWith(appTemp + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
-                await _dialogs.ShowErrorAsync("Cleanup refused",
-                    "For safety, temporary cleanup only runs inside PixelForge's own temp directory: " + appTemp);
+                await _dialogs.ShowErrorAsync(Loc.T("Cleanup refused"),
+                    Loc.F("For safety, temporary cleanup only runs inside PixelForge's own temp directory: {0}", appTemp));
                 return;
             }
-            if (!await _dialogs.ConfirmAsync("Clean temporary files?",
-                    $"Delete files under:\n{target}\n\nActive jobs and OCR review files may be affected.",
-                    "Clean temp files", "Cancel", destructive: true))
+            if (!await _dialogs.ConfirmAsync(Loc.T("Clean temporary files?"),
+                    Loc.F("Delete files under:\n{0}\n\nActive jobs and OCR review files may be affected.", target),
+                    Loc.T("Clean temp files"), Loc.T("Cancel"), destructive: true))
                 return;
 
             if (Directory.Exists(target))
             {
                 if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
                 {
-                    await _dialogs.ShowErrorAsync("Cleanup refused",
-                        "The temporary directory is a symbolic link or junction. Remove it manually after checking its target.");
+                    await _dialogs.ShowErrorAsync(Loc.T("Cleanup refused"),
+                        Loc.T("The temporary directory is a symbolic link or junction. Remove it manually after checking its target."));
                     return;
                 }
 
@@ -971,11 +1250,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                     catch { }
                 }
             }
-            await _dialogs.ShowMessageAsync("Temporary files cleaned", "Stale temporary files were removed where possible.");
+            await _dialogs.ShowMessageAsync(Loc.T("Temporary files cleaned"), Loc.T("Stale temporary files were removed where possible."));
         }
         catch (Exception ex)
         {
-            await _dialogs.ShowErrorAsync("Cleanup failed", ex.Message);
+            await _dialogs.ShowErrorAsync(Loc.T("Cleanup failed"), ex.Message);
         }
     }
 
@@ -987,6 +1266,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var url = UpdateReleaseUrl;
         if (string.IsNullOrWhiteSpace(url)) return;
+        if (!Services.SafeFileOpen.IsSafeExternalUrl(url)) return;
         try
         {
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -1006,6 +1286,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var url = UpdateDownloadUrl ?? UpdateReleaseUrl;
         if (string.IsNullOrWhiteSpace(url)) return;
+        if (!Services.SafeFileOpen.IsSafeExternalUrl(url)) return;
         try
         {
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -1026,9 +1307,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         IsUpdateChecking = true;
         try
         {
-            UpdateStatus = "Checking GitHub releases…";
+            UpdateStatus = Loc.T("Checking GitHub releases…");
             var result = await _updates.CheckAsync(includePreReleases: false);
-            UpdateStatus = result.Message ?? "The update service is unavailable.";
+            UpdateStatus = result.Message ?? Loc.T("The update service is unavailable.");
 
             if (result.Outcome is not (UpdateCheckOutcome.UpdateAvailable or UpdateCheckOutcome.PreReleaseAvailable) ||
                 result.Release is null)
@@ -1045,7 +1326,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var asset = release.Assets.FirstOrDefault(a => a.IsInstaller)
                         ?? release.Assets.FirstOrDefault(a => a.IsPortable);
             UpdateDownloadUrl = asset?.DownloadUrl;
-            UpdateDownloadLabel = asset is null ? "Open release page" : $"Download {release.Version}";
+            UpdateDownloadLabel = asset is null ? Loc.T("Open release page") : Loc.F("Download {0}", release.Version);
 
             var alreadyNotified = string.Equals(_settings.Settings.Updates.LastNotifiedVersion,
                 release.Version, StringComparison.OrdinalIgnoreCase);
@@ -1057,7 +1338,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            UpdateStatus = "The update service is unavailable. Check your connection and try again.";
+            UpdateStatus = Loc.T("The update service is unavailable. Check your connection and try again.");
             _logger.LogWarning("Update check failed: {Message}", ex.Message);
         }
         finally
@@ -1078,44 +1359,55 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var package = new DataPackage();
             package.SetText(DiagnosticsReport);
             Clipboard.SetContent(package);
-            await _dialogs.ShowMessageAsync("Diagnostics copied", "The report is on the clipboard.");
+            await _dialogs.ShowMessageAsync(Loc.T("Diagnostics copied"), Loc.T("The report is on the clipboard."));
         }
         catch (Exception ex)
         {
-            await _dialogs.ShowErrorAsync("Could not copy diagnostics", ex.Message);
+            await _dialogs.ShowErrorAsync(Loc.T("Could not copy diagnostics"), ex.Message);
         }
     }
 
-    private async Task SaveNowAsync()
+    private async Task SaveNowAsync(CancellationToken cancellationToken = default)
     {
         if (_loading) return;
         try
         {
-            await _settings.SaveAsync();
-            SaveStatus = "Saved just now · settings are local";
+            await _settings.SaveAsync(cancellationToken);
+            SaveStatus = Loc.T("Saved just now · settings are local");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded by a newer debounced save.
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Settings save failed");
-            SaveStatus = "Could not save settings";
+            SaveStatus = Loc.T("Could not save settings");
         }
     }
 
     private void ScheduleSave()
     {
         if (_loading) return;
+        var generation = ++_saveGeneration;
+        // OP-11: cancel only - never dispose a CTS whose token an
+        // in-flight save may still hold. Disposal happens in Dispose().
         _saveCts?.Cancel();
-        _saveCts?.Dispose();
         _saveCts = new CancellationTokenSource();
-        _ = SaveDebouncedAsync(_saveCts.Token);
+        _ = SaveDebouncedAsync(_saveCts.Token, generation);
     }
 
-    private async Task SaveDebouncedAsync(CancellationToken cancellationToken)
+    private async Task SaveDebouncedAsync(CancellationToken cancellationToken, int generation)
     {
         try
         {
             await Task.Delay(350, cancellationToken);
-            if (!cancellationToken.IsCancellationRequested) await SaveNowAsync();
+            // Only the latest generation saves. A save already past the
+            // delay when a newer edit arrives is superseded here (or
+            // aborted via the token passed to SaveAsync), so a stale
+            // save cannot finish last and overwrite newer settings.
+            if (!cancellationToken.IsCancellationRequested && generation == _saveGeneration)
+                await SaveNowAsync(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -1123,9 +1415,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void ApplyGeneral()
+    private void ApplyGeneral(AppSettings settings)
     {
-        var g = _settings.Settings.General;
+        var g = settings.General;
         g.Language = SelectedLanguage?.Locale ?? LocalizationService.CurrentLocale;
         g.Theme = SelectedTheme?.Value ?? ThemeMode.System;
         if (IsValidHex(AccentHex)) g.AccentColorHex = AccentHex;
@@ -1139,9 +1431,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         g.OpenOutputAfterJob = OpenOutputAfterJob;
     }
 
-    private void ApplyConverter()
+    private void ApplyConverter(AppSettings settings)
     {
-        var c = _settings.Settings.Converter;
+        var c = settings.Converter;
         if (SelectedImageFormat is not null) c.ImageFormatId = SelectedImageFormat.Id;
         c.ImageQuality = (int)Math.Clamp(ImageQuality, 1, 100);
         if (SelectedAudioFormat is not null) c.AudioFormatId = SelectedAudioFormat.Id;
@@ -1153,9 +1445,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         c.ImagePreserveMetadata = ConverterPreserveMetadata;
     }
 
-    private void ApplyUpscaler()
+    private void ApplyUpscaler(AppSettings settings)
     {
-        var u = _settings.Settings.Upscaler;
+        var u = settings.Upscaler;
         u.Method = SelectedUpscaleMethod?.Value ?? UpscaleMethod.Traditional;
         u.Algorithm = SelectedUpscaleAlgorithm?.Value ?? ResamplingAlgorithm.Lanczos;
         u.ExecutionProvider = SelectedProviderKind?.Value ?? ExecutionProviderKind.Auto;
@@ -1163,7 +1455,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         u.ScaleFactor = SelectedUpscaleScale?.Value ?? 4;
         u.TileSize = (int)Math.Clamp(UpscaleTileSize, 0, 2048);
         u.TileOverlap = (int)Math.Clamp(UpscaleOverlap, 0, 512);
-        u.OutputFormatId = SelectedUpscaleFormat?.Id ?? FormatIds.Auto;
+        // OP-04: never overwrite the stored format with Auto just because
+        // the format list has not loaded (initialization-failure window).
+        if (SelectedUpscaleFormat is not null) u.OutputFormatId = SelectedUpscaleFormat.Id;
         u.FileNameSuffix = UpscaleSuffix;
         u.IncludeSubfolders = UpscaleIncludeSubfolders;
         u.PreserveFolderStructure = UpscalePreserveStructure;
@@ -1171,9 +1465,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         u.DefaultOutputDirectory = UpscaleOutputDirectory;
     }
 
-    private void ApplyOcrDefaults()
+    private void ApplyAiImages(AppSettings settings)
     {
-        var o = _settings.Settings.Ocr;
+        var sd = settings.StableDiffusion;
+        sd.RuntimeBackendPreference = SelectedSdRuntimeBackend?.Value ?? "Auto";
+        sd.ModelDirectory = SdModelDirectory;
+        sd.DefaultOutputDirectory = SdDefaultOutputDirectory;
+        sd.HideGeneratedFiles = HideGeneratedFiles;
+        sd.CheckRuntimeUpdates = CheckRuntimeUpdates;
+    }
+
+    private void ApplyOcrDefaults(AppSettings settings)
+    {
+        var o = settings.Ocr;
         if (SelectedOcrModel is not null) o.ModelId = SelectedOcrModel.Id;
         o.ExecutionProvider = SelectedOcrProvider?.Value ?? ExecutionProviderKind.Auto;
         o.GeneratePdf = OcrGeneratePdf;
@@ -1182,9 +1486,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         o.DefaultOutputDirectory = OcrOutputDirectory;
     }
 
-    private void ApplyVideoDefaults()
+    private void ApplyVideoDefaults(AppSettings settings)
     {
-        var v = _settings.Settings.VideoUpscaler;
+        var v = settings.VideoUpscaler;
         v.EnableSuperResolution = VideoEnableSuperResolution;
         v.EnableInterpolation = VideoEnableInterpolation;
         if (SelectedVideoModel is not null) v.ImageModelId = SelectedVideoModel.Id;
@@ -1198,36 +1502,43 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         v.DefaultOutputDirectory = VideoOutputDirectory;
     }
 
-    private void ApplyProcessing()
+    private void ApplyProcessing(AppSettings settings)
     {
-        var p = _settings.Settings.Processing;
+        var p = settings.Processing;
         p.MaxConcurrentJobs = (int)Math.Clamp(MaxConcurrentJobs, 1, 8);
         p.GpuConcurrency = (int)Math.Clamp(GpuConcurrency, 1, 2);
         p.TempDirectory = TempDirectory;
         p.CleanupTempOnExit = CleanupTempOnExit;
         p.KeepTempOnFailure = KeepTempOnFailure;
         p.LogLevel = LogLevel;
-        _settings.Settings.Storage.HistoryRetentionDays = (int)Math.Clamp(HistoryRetentionDays, 0, 3650);
-        _settings.Settings.Storage.MaxHistoryEntries = (int)Math.Clamp(MaxHistoryEntries, 100, 100000);
-        _settings.Settings.Storage.SaveJobHistory = SaveJobHistory;
+        settings.Storage.HistoryRetentionDays = (int)Math.Clamp(HistoryRetentionDays, 0, 3650);
+        settings.Storage.MaxHistoryEntries = (int)Math.Clamp(MaxHistoryEntries, 100, 100000);
+        settings.Storage.SaveJobHistory = SaveJobHistory;
     }
 
     private void ApplyAndSave()
     {
         if (_loading) return;
-        ApplyGeneral();
-        ApplyConverter();
-        ApplyOcrDefaults();
-        ApplyUpscaler();
-        ApplyVideoDefaults();
-        ApplyProcessing();
-        ApplyUpdates();
+        // The Settings getter returns a clone (DOM-02/INFRA-11): mutations
+        // must go through UpdateAsync, which clones, applies, saves, then
+        // swaps. ScheduleSave remains as a debounced safety save.
+        _ = _settings.UpdateAsync(settings =>
+        {
+            ApplyGeneral(settings);
+            ApplyConverter(settings);
+            ApplyOcrDefaults(settings);
+            ApplyUpscaler(settings);
+            ApplyAiImages(settings);
+            ApplyVideoDefaults(settings);
+            ApplyProcessing(settings);
+            ApplyUpdates(settings);
+        });
         ScheduleSave();
     }
 
-    private void ApplyUpdates()
+    private void ApplyUpdates(AppSettings settings)
     {
-        _settings.Settings.Updates.CheckOnStartup = CheckForUpdatesOnStartup;
+        settings.Updates.CheckOnStartup = CheckForUpdatesOnStartup;
     }
 
     private static bool IsValidHex(string value)
@@ -1342,6 +1653,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsStorage));
         OnPropertyChanged(nameof(IsDiagnostics));
         OnPropertyChanged(nameof(IsAbout));
+        OnPropertyChanged(nameof(IsAiImages));
         if (value.Value == SettingsSection.Diagnostics && string.IsNullOrWhiteSpace(DiagnosticsReport))
             _ = RefreshDiagnosticsAsync();
     }
@@ -1361,7 +1673,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         if (!LocalizationService.SetLanguage(value.Locale)) return;
         ApplyAndSave();
-        SaveStatus = "Language applied";
+        SaveStatus = Loc.T("Language applied");
     }
     partial void OnSelectedThemeChanged(Option<ThemeMode> value) => ApplyAndSave();
     partial void OnAccentHexChanged(string value)
@@ -1411,6 +1723,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnUpscalePreserveStructureChanged(bool value) => ApplyAndSave();
     partial void OnModelDirectoryChanged(string value) => ApplyAndSave();
     partial void OnUpscaleOutputDirectoryChanged(string value) => ApplyAndSave();
+    partial void OnSelectedSdRuntimeBackendChanged(Option<string> value)
+    {
+        OnPropertyChanged(nameof(SdRuntimeBackendPreference));
+        ApplyAndSave();
+    }
+    partial void OnSdModelDirectoryChanged(string value) => ApplyAndSave();
+    partial void OnSdDefaultOutputDirectoryChanged(string value) => ApplyAndSave();
+    partial void OnHideGeneratedFilesChanged(bool value) => ApplyAndSave();
+    partial void OnCheckRuntimeUpdatesChanged(bool value) => ApplyAndSave();
     partial void OnVideoEnableSuperResolutionChanged(bool value) => ApplyAndSave();
     partial void OnVideoEnableInterpolationChanged(bool value)
     {
@@ -1449,6 +1770,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (_disposed) return;
         _disposed = true;
         _models.ModelsChanged -= OnModelsChanged;
+        _sdRuntimes.RuntimesChanged -= OnSdRuntimesChanged;
         _saveCts?.Cancel();
         _saveCts?.Dispose();
     }

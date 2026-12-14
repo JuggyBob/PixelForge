@@ -6,6 +6,7 @@ namespace PixelForge.Domain.Models;
 /// The media contract carried by a pipeline port. Folder is only produced by
 /// archive extraction and cannot be consumed by another processing step.
 /// </summary>
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum PipelineMediaType
 {
     Unknown = 0,
@@ -18,6 +19,7 @@ public enum PipelineMediaType
     Folder = 7
 }
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum PipelineNodeKind
 {
     Input = 0,
@@ -25,12 +27,14 @@ public enum PipelineNodeKind
     Output = 2
 }
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum PipelineIssueSeverity
 {
     Warning = 0,
     Error = 1
 }
 
+/// <summary>Persisted by NAME in JSON: member names and ordinals are a persistence contract — never rename/reorder/insert; append only and extend the DomainCoreCompatibilityTests snapshot.</summary>
 public enum PipelineRunState
 {
     Preparing = 0,
@@ -58,7 +62,7 @@ public sealed class PipelineInputConfiguration
 
     public PipelineInputConfiguration Clone() => new()
     {
-        Paths = [.. Paths],
+        Paths = Paths is null ? [] : [.. Paths],
         FolderPath = FolderPath,
         Recursive = Recursive,
         PreserveFolderStructure = PreserveFolderStructure
@@ -72,6 +76,8 @@ public sealed class PipelineOutputConfiguration
     public CollisionPolicy CollisionPolicy { get; set; } = CollisionPolicy.UniqueName;
     public bool PreserveFolderStructure { get; set; } = true;
     public bool KeepIntermediateFiles { get; set; }
+    public bool HideOutputFiles { get; set; }
+    public bool UseInputFolderAsOutput { get; set; }
 
     public PipelineOutputConfiguration Clone() => (PipelineOutputConfiguration)MemberwiseClone();
 }
@@ -108,8 +114,8 @@ public sealed class PipelineNodeDefinition
         Y = Y,
         IsExpanded = IsExpanded,
         ConfigurationJson = ConfigurationJson,
-        Input = Input.Clone(),
-        Output = Output.Clone()
+        Input = Input?.Clone() ?? new PipelineInputConfiguration(),
+        Output = Output?.Clone() ?? new PipelineOutputConfiguration()
     };
 }
 
@@ -135,13 +141,19 @@ public sealed class PipelineDefinition
     public List<PipelineNodeDefinition> Nodes { get; set; } = [];
     public List<PipelineConnectionDefinition> Connections { get; set; } = [];
 
+    // DOM-15: boundary getters return the FIRST matching node. The contract
+    // is exactly one Input and one Output node; PipelineValidator enforces
+    // that (duplicate/missing boundaries are validation errors). Consumers
+    // must run the validator before trusting these getters, or handle the
+    // extra nodes themselves — duplicates are not merged or rejected here.
     [JsonIgnore]
     public PipelineNodeDefinition? InputNode =>
-        Nodes.FirstOrDefault(n => n.Kind == PipelineNodeKind.Input);
+        (Nodes ?? []).FirstOrDefault(n => n is not null && n.Kind == PipelineNodeKind.Input);
 
+    /// <summary>DOM-15: see <see cref="InputNode"/> — exactly one Output node, validator-enforced.</summary>
     [JsonIgnore]
     public PipelineNodeDefinition? OutputNode =>
-        Nodes.FirstOrDefault(n => n.Kind == PipelineNodeKind.Output);
+        (Nodes ?? []).FirstOrDefault(n => n is not null && n.Kind == PipelineNodeKind.Output);
 
     public PipelineDefinition Clone() => new()
     {
@@ -151,8 +163,8 @@ public sealed class PipelineDefinition
         TemplateId = TemplateId,
         CreatedAt = CreatedAt,
         ModifiedAt = ModifiedAt,
-        Nodes = Nodes.Select(n => n.Clone()).ToList(),
-        Connections = Connections.Select(c => c.Clone()).ToList()
+        Nodes = (Nodes ?? []).Select(n => n.Clone()).ToList(),
+        Connections = (Connections ?? []).Select(c => c.Clone()).ToList()
     };
 
     /// <summary>
@@ -208,11 +220,27 @@ public sealed class PipelineValidationResult
 
     public int WarningCount => Issues.Count(i => i.Severity == PipelineIssueSeverity.Warning);
 
-    public static PipelineValidationResult Valid(params PipelineValidationIssue[] warnings) =>
-        new() { Issues = warnings };
+    // DOM-14: factory invariants are enforced, not just named. Valid()
+    // rejects any Error-severity issue; Invalid() requires at least one
+    // Error-severity issue (its previous zero-issue form yielded a
+    // successful-looking IsValid == true). No in-tree caller passed
+    // error issues to Valid (it was unused) and the one Invalid caller
+    // passes an Error issue, so enforcement changes no live behavior.
+    public static PipelineValidationResult Valid(params PipelineValidationIssue[]? warnings)
+    {
+        var issues = warnings ?? [];
+        if (issues.Any(i => i?.Severity == PipelineIssueSeverity.Error))
+            throw new ArgumentException("Valid() cannot contain error-severity issues; use Invalid().", nameof(warnings));
+        return new PipelineValidationResult { Issues = issues };
+    }
 
-    public static PipelineValidationResult Invalid(params PipelineValidationIssue[] issues) =>
-        new() { Issues = issues };
+    public static PipelineValidationResult Invalid(params PipelineValidationIssue[]? issues)
+    {
+        var safe = issues ?? [];
+        if (!safe.Any(i => i?.Severity == PipelineIssueSeverity.Error))
+            throw new ArgumentException("Invalid() requires at least one error-severity issue.", nameof(issues));
+        return new PipelineValidationResult { Issues = safe };
+    }
 }
 
 public sealed class PipelineRunSnapshot
@@ -249,7 +277,7 @@ public sealed class PipelineRunSnapshot
         Message = Message,
         StartedAt = StartedAt,
         CompletedAt = CompletedAt,
-        JobIds = [.. JobIds]
+        JobIds = JobIds is null ? [] : [.. JobIds]
     };
 
     public bool IsTerminal => State is PipelineRunState.Completed

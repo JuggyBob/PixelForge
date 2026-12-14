@@ -14,12 +14,12 @@ PixelForge brings image, audio, video, document, e-book, and archive conversion 
 
 | Package | Download |
 |---|---|
-| Windows x64 installer (Inno Setup) | [PixelForge-Setup-2.0.0-x64.exe](https://github.com/JuggyBob/PixelForge/releases/download/v2.0.0/PixelForge-Setup-2.0.0-x64.exe) |
-| Windows x64 MSI (alternative installer) | [PixelForge-Setup-2.0.0-x64.msi](https://github.com/JuggyBob/PixelForge/releases/download/v2.0.0/PixelForge-Setup-2.0.0-x64.msi) |
-| Portable ZIP | [PixelForge-Portable-2.0.0-x64.zip](https://github.com/JuggyBob/PixelForge/releases/download/v2.0.0/PixelForge-Portable-2.0.0-x64.zip) |
-| Checksums | [SHA256SUMS.txt](https://github.com/JuggyBob/PixelForge/releases/download/v2.0.0/SHA256SUMS.txt) |
+| Windows x64 installer (Inno Setup) | [PixelForge-Setup-2.1.0-x64.exe](https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.exe) |
+| Windows x64 MSI (alternative installer) | [PixelForge-Setup-2.1.0-x64.msi](https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.msi) |
+| Portable ZIP | [PixelForge-Portable-2.1.0-x64.zip](https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Portable-2.1.0-x64.zip) |
+| Checksums | [SHA256SUMS.txt](https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/SHA256SUMS.txt) |
 
-> **These v2.0.0 assets are unsigned.** Windows SmartScreen may show a warning.
+> **These v2.1.0 assets are unsigned.** Windows SmartScreen may show a warning.
 > Verify the SHA-256 values in `SHA256SUMS.txt` before running an installer.
 > See [CODE_SIGNING.md](CODE_SIGNING.md).
 
@@ -57,6 +57,7 @@ The application is designed for people who need a dependable local media workflo
 - Convert images, audio, video, documents, e-books, and archives in one place.
 - Apply focused audio, image, and video operations without a scripting pipeline.
 - Upscale images with traditional resampling or local AI models.
+- Generate images locally from a prompt with stable-diffusion.cpp (GGUF and SafeTensors models), with live step previews while sampling.
 - Upscale video frame by frame and interpolate frame rates with RIFE.
 - Turn scanned pages into ordered DOCX and PDF documents.
 - Automate repeat work with watch folders, reusable visual pipelines, and a persistent queue.
@@ -90,6 +91,12 @@ Transcode or remux video with codec-aware presets, hardware encoding where a rea
 
 Use five traditional resampling algorithms or local AI models including Real-ESRGAN, SwinIR, SPAN, SCUNet, NAFNet, Waifu2x, and Real-CUGAN. Tiled inference keeps memory bounded.
 
+### AI image generation
+
+![AI image generation](docs/screenshots/ai-images.png)
+
+Generate images locally with a downloadable stable-diffusion.cpp runtime. Pick a GGUF bundle or SafeTensors checkpoint, write a prompt, and watch live step previews appear in the Results pane while sampling finishes. Create, Edit, Transform, Inpaint, Extend, and Reference modes share one workspace with presets and a results gallery. The runtime backend (ROCm, Vulkan, CUDA 12, or CPU) is chosen for your GPU and can be overridden in the panel.
+
 ### OCR documents
 
 ![OCR documents](docs/screenshots/ocr-documents.png)
@@ -105,6 +112,10 @@ Chain operations into reusable visual workflows. Start from a built-in template 
 ![Pipeline editor](docs/screenshots/pipeline-editor.png)
 
 The editor shows a saved Input → Resize image → Convert image → Output graph with the Convert step expanded to reveal its settings.
+
+![Pipeline generating and upscaling images](docs/screenshots/pipeline-generate.png)
+
+Generation pipelines are source-first: the Generate image action seeds its own inputs, so the "Generate and upscale images" template runs Generate → AI upscale → Output with no Input node. Add an Input node whenever a graph should also consume on-disk files.
 
 ### Processing queue
 
@@ -199,6 +210,12 @@ More screenshots are available in [docs/SCREENSHOTS.md](docs/SCREENSHOTS.md).
 - **MSI installer** alongside the existing Inno Setup EXE and portable ZIP.
 - Optional temporal stability for video upscaling, resumable model/runtime downloads, requested-vs-actual provider reporting, copyable job reports, versioned history export/import, first-run onboarding, and automatic llama.cpp runtime upgrades.
 
+### 2.1.0 additions
+
+- **AI Images workspace** with local text-to-image generation through stable-diffusion.cpp: GGUF bundles (for example Z-Image Turbo) and SafeTensors checkpoints (for example SDXL-family models), Create/Edit/Transform/Inpaint/Extend/Reference modes, editable resolution/sampler/scheduler, seed controls, batch and runs, presets, a results gallery, and live step previews during sampling. Hardware-aware runtime selection (AMD: ROCm then Vulkan; NVIDIA: CUDA 12 then Vulkan; Intel: Vulkan) with an explicit backend picker; alternative-backend updates require confirmation and never silently replace the installed backend. See the AI Images panel in the app for the current runtime status and model list.
+- **Generation in Pipelines**: the Generate image action is a source step that seeds its own inputs, and the "Generate and upscale images" template is source-first with no Input node. Input nodes remain addable and connectable for hybrid graphs.
+- **Fixes**: model downloads failing validation through a mis-resolved validation host (only the bundled cli host is used now, with a gated in-process fallback); ROCm runtime loading (libhipblaslt.dll shim for ROCm's hipblaslt.dll); folder-imported SD bundles binding foreign VAE/encoders; the editor crash on Input deletion and absent-Input chain validation; blank editable AI combo boxes; clipped runtime-panel buttons. Repeat SD model resolves now skip full re-hashes via a size+mtime fingerprint (full SHA-256 verification still runs on first use per session).
+
 ## Supported formats
 
 Format support is determined by the bundled engines at runtime. The converter only offers a target when the installed engine reports that it can write it.
@@ -218,7 +235,7 @@ See [docs/SUPPORTED_FORMATS.md](docs/SUPPORTED_FORMATS.md) for detailed input/ou
 
 ### Setup installer
 
-1. Download `PixelForge-Setup-2.0.0-x64.exe` from the [v2.0.0 release](https://github.com/JuggyBob/PixelForge/releases/tag/v2.0.0).
+1. Download `PixelForge-Setup-2.1.0-x64.exe` from the [v2.0.0 release](https://github.com/JuggyBob/PixelForge/releases/tag/v2.1.0).
 2. Run the installer. It installs per user by default to `%LOCALAPPDATA%\Programs\PixelForge`.
 3. Start PixelForge from the Start menu. A desktop shortcut is optional.
 4. To remove it, use **Settings > Apps > PixelForge > Uninstall**, or the uninstaller in the installation folder.
@@ -229,24 +246,24 @@ The installer does not require administrator rights. It includes FFmpeg, Pandoc,
 
 ### MSI installer
 
-1. Download `PixelForge-Setup-2.0.0-x64.msi` from the [v2.0.0 release](https://github.com/JuggyBob/PixelForge/releases/tag/v2.0.0).
+1. Download `PixelForge-Setup-2.1.0-x64.msi` from the [v2.0.0 release](https://github.com/JuggyBob/PixelForge/releases/tag/v2.1.0).
 2. Run the MSI. It installs per user to `%LOCALAPPDATA%\Programs\PixelForge`, does not require administrator rights, and refuses to install while the Inno Setup product is installed. Windows may list it in the machine-wide Add/Remove Programs view while the files remain under the current user.
 3. Start PixelForge from the Start menu; remove it via **Settings > Apps > PixelForge > Uninstall**.
 
-The MSI is unsigned for v2.0.0; Windows SmartScreen may warn.
+The MSI is unsigned for v2.1.0; Windows SmartScreen may warn.
 
 ### Portable ZIP
 
-1. Download `PixelForge-Portable-2.0.0-x64.zip`.
+1. Download `PixelForge-Portable-2.1.0-x64.zip`.
 2. Extract it to a folder you can write to.
 3. Run `PixelForge.exe`.
 4. By default, user data lives in `%LOCALAPPDATA%\PixelForge`; set `PIXELFORGE_DATA_DIR` to keep a profile beside the application.
 
-The portable package contains the same runtime engines as the installers. It does not register shortcuts or an uninstaller. The executable inside the ZIP is unsigned for v2.0.0.
+The portable package contains the same runtime engines as the installers. It does not register shortcuts or an uninstaller. The executable inside the ZIP is unsigned for v2.1.0.
 
 ### Optional AI models
 
-Real-ESRGAN, SwinIR, SPAN, SCUNet, NAFNet, RIFE, PP-OCRv6 (Small/Medium), and advanced OCR models are **not** included in the base download. Open the shared **AI Models** panel from Settings, Image Upscaler, Video Upscaler, or OCR Documents to install them. Downloads are SHA-256 verified before installation, and advanced OCR runtimes are installed only when needed.
+Real-ESRGAN, SwinIR, SPAN, SCUNet, NAFNet, RIFE, PP-OCRv6 (Small/Medium), and advanced OCR models are **not** included in the base download. Open the shared **AI Models** panel from Settings, Image Upscaler, Video Upscaler, or OCR Documents to install them. Downloads are SHA-256 verified before installation, and advanced OCR runtimes are installed only when needed. The stable-diffusion.cpp runtime for AI Images is likewise a separate, verifiable download from the AI Images panel (ROCm, Vulkan, CUDA 12, or CPU build); your GGUF/SafeTensors image models can live in a folder you choose and import.
 
 ## Quick start
 
@@ -265,6 +282,13 @@ Real-ESRGAN, SwinIR, SPAN, SCUNet, NAFNet, RIFE, PP-OCRv6 (Small/Medium), and ad
 2. Add images or scan a folder.
 3. Choose a traditional algorithm or an AI model, scale, provider, and tiling options.
 4. Add to the queue, then compare input and output in History.
+
+### Generate an image
+
+1. Open **AI Images** and download the stable-diffusion.cpp runtime for your GPU (or pick a build with the Runtime backend selector).
+2. Add or import a GGUF or SafeTensors image model (models live in a folder you choose).
+3. Write a prompt, set resolution, steps, and sampler/scheduler, then select **Generate image**.
+4. Watch live step previews in Results; finished images are verified and added to the gallery and History.
 
 ### Create an OCR document
 

@@ -29,7 +29,7 @@ public sealed partial class AudioWorkspaceViewModel : WorkspaceViewModel
 
     public override OperationKind Operation => OperationKind.AudioConvert;
     public override string CategoryTitle => LocalizationService.T("Audio");
-    public override string CategorySubtitle => "Transcode audio with verified codecs, sample rates and metadata.";
+    public override string CategorySubtitle => LocalizationService.T("Transcode audio with verified codecs, sample rates and metadata.");
     public override string CategoryGlyph => "\uE8D6";
 
     public IReadOnlyList<Option<int>> BitrateOptions { get; } =
@@ -90,7 +90,7 @@ public sealed partial class AudioWorkspaceViewModel : WorkspaceViewModel
     public bool ShowCompressionLevel => SelectedEncoder?.Id == "flac";
     public bool ShowSampleRate => true;
     public bool ShowChannels => true;
-    public string EncoderHint => SelectedEncoder?.Notes ?? SelectedEncoder?.DisplayName ?? "Choose an encoder";
+    public string EncoderHint => SelectedEncoder?.Notes ?? SelectedEncoder?.DisplayName ?? LocalizationService.T("Choose an encoder");
 
     protected override void OnFormatChanged()
     {
@@ -102,6 +102,9 @@ public sealed partial class AudioWorkspaceViewModel : WorkspaceViewModel
         var defaultCodec = CompatibilityMatrix.GetDefaultAudioCodec(SelectedFormat?.Id ?? "");
         SelectedCodec = Codecs.FirstOrDefault(c => string.Equals(c.Id, defaultCodec, StringComparison.OrdinalIgnoreCase))
                         ?? Codecs.FirstOrDefault();
+        // Codecs collection was replaced: re-raise even if the rebuilt
+        // record compares equal to the previous selection.
+        OnPropertyChanged(nameof(SelectedCodec));
         _updating = false;
         LoadEncoders();
         RaiseChanged();
@@ -114,6 +117,7 @@ public sealed partial class AudioWorkspaceViewModel : WorkspaceViewModel
             .Where(e => e.IsAvailable)
             .OrderBy(e => e.Priority) ?? Enumerable.Empty<EncoderCapability>()).ToList());
         SelectedEncoder = Encoders.FirstOrDefault();
+        OnPropertyChanged(nameof(SelectedEncoder));
         _updating = false;
         RefreshEncoderState();
         RaiseChanged();
@@ -139,7 +143,7 @@ public sealed partial class AudioWorkspaceViewModel : WorkspaceViewModel
 
     protected override string BuildSummary()
     {
-        if (SelectedFormat is null || SelectedCodec is null) return "Choose an audio format";
+        if (SelectedFormat is null || SelectedCodec is null) return LocalizationService.T("Choose an audio format");
         var rate = ShowVariableQuality
             ? LocalizationService.F("VBR {0}", VariableQuality.ToString("0", LocalizationService.CurrentCulture))
             : LocalizationService.F("{0} kbps", SelectedBitrate.Value);

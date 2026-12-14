@@ -53,6 +53,49 @@ public sealed partial class PipelineListItemViewModel : ObservableObject
     }
 }
 
+/// <summary>
+/// Shared in-process start gate + display-run selection for the editor and
+/// list run surfaces. The Application run service (not editable in this
+/// change) has no duplicate-start guard of its own, so both surfaces claim
+/// the pipeline synchronously before their first await and release in a
+/// finally block. This covers editor+list double-clicks in this process;
+/// direct service callers / other processes remain unguarded.
+/// </summary>
+internal static class PipelineRunGuards
+{
+    private static readonly HashSet<Guid> Starting = [];
+    private static readonly object Gate = new();
+
+    public static bool TryBegin(Guid pipelineId)
+    {
+        lock (Gate) return Starting.Add(pipelineId);
+    }
+
+    public static void End(Guid pipelineId)
+    {
+        lock (Gate) Starting.Remove(pipelineId);
+    }
+
+    public static bool IsStarting(Guid pipelineId)
+    {
+        lock (Gate) return Starting.Contains(pipelineId);
+    }
+
+    /// <summary>
+    /// The run a progress consumer should display: the latest active
+    /// (non-terminal) run if one exists, otherwise the latest run overall
+    /// by StartedAt. Taking the first match in list order could surface an
+    /// older terminal run (e.g. a fast duplicate that finished while a
+    /// longer run is still active, or same-tick StartedAt ties) and mask
+    /// the current run.
+    /// </summary>
+    public static PipelineRunSnapshot? SelectDisplayRun(IEnumerable<PipelineRunSnapshot> runs, Guid pipelineId) =>
+        runs.Where(r => r.PipelineId == pipelineId)
+            .OrderBy(r => r.IsTerminal)
+            .ThenByDescending(r => r.StartedAt)
+            .FirstOrDefault();
+}
+
 public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
 {
     private readonly IPipelineStore _store;
@@ -110,6 +153,7 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isEditing;
     [ObservableProperty] private string _searchText = "";
     [ObservableProperty] private bool _isBusy;
+    private int _loadGeneration;
     [ObservableProperty] private string _statusText = "";
     [ObservableProperty] private PipelineListItemViewModel? _selectedPipeline;
 
@@ -120,10 +164,14 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
 
     public async Task LoadAsync()
     {
+        // OP-07: generation guard so overlapping loads cannot apply out of
+        // order (or clear IsBusy under a newer load).
+        var generation = ++_loadGeneration;
         IsBusy = true;
         try
         {
             var definitions = await _store.LoadAsync();
+            if (generation != _loadGeneration) return;
             Pipelines.Clear();
             foreach (var definition in definitions.OrderByDescending(d => d.ModifiedAt))
                 Pipelines.Add(new PipelineListItemViewModel(definition));
@@ -133,11 +181,12 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            _notifications.Notify("Something went wrong", ex.Message, NotificationSeverity.Error);
+            if (generation == _loadGeneration)
+                _notifications.Notify("Something went wrong", ex.Message, NotificationSeverity.Error);
         }
         finally
         {
-            IsBusy = false;
+            if (generation == _loadGeneration) IsBusy = false;
         }
     }
 
@@ -178,8 +227,23 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
         Editor = new PipelineEditorViewModel(definition, _store, _serializer, _validator, _runs, _inspector,
             _thumbnails, _picker, _scanner, _dialogs, _notifications, _settings, _paths, _models, _ocrModels, _registry);
         Editor.PropertyChanged += OnEditorPropertyChanged;
+        // OP-23: IsEditing is set only after InitializeAsync succeeds.
+        // On failure the half-initialized editor is torn down and the VM
+        // stays in Management state, matching what the page shows.
+        try
+        {
+            await Editor.InitializeAsync();
+        }
+        catch
+        {
+            Editor.PropertyChanged -= OnEditorPropertyChanged;
+            Editor.Dispose();
+            Editor = null;
+            IsEditing = false;
+            throw;
+        }
+
         IsEditing = true;
-        await Editor.InitializeAsync();
         EditorChanged?.Invoke(this, EventArgs.Empty);
         return Editor;
     }
@@ -239,41 +303,54 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
 
     public async Task RunAsync(PipelineListItemViewModel item)
     {
-        if (_runs.Runs.Any(r => r.PipelineId == item.Id && !r.IsTerminal))
-        {
-            _notifications.Notify("Pipeline already running", item.Name, NotificationSeverity.Info);
-            return;
-        }
-
-        var definition = (await _store.LoadAsync()).FirstOrDefault(p => p.Id == item.Id)?.Clone()
-                         ?? item.Definition.Clone();
-        var (plan, validation) = await _validator.BuildPlanAsync(definition);
-        if (plan is null)
-        {
-            var details = string.Join("\n", validation.Issues
-                .Where(i => i.Severity == PipelineIssueSeverity.Error)
-                .Take(8)
-                .Select(i => Loc.T("Pipeline.Validation." + i.Code)));
-            await _dialogs.ShowErrorAsync("Pipeline needs attention",
-                "Fix the highlighted operations before running this pipeline.", details);
-            return;
-        }
-
+        // Synchronous shared guard BEFORE any await (see
+        // PipelineRunGuards): claiming here means a fast second click, or a
+        // concurrently starting editor run for the same pipeline, cannot
+        // also pass the active-run check below while LoadAsync/BuildPlan/
+        // Start are in flight. Released in finally on every path.
+        if (!PipelineRunGuards.TryBegin(item.Id)) return;
         try
         {
-            await _runs.StartAsync(definition);
-            _notifications.Notify("Pipeline started", item.Definition.Name, NotificationSeverity.Info);
+            if (_runs.Runs.Any(r => r.PipelineId == item.Id && !r.IsTerminal))
+            {
+                _notifications.Notify("Pipeline already running", item.Name, NotificationSeverity.Info);
+                return;
+            }
+
+            var definition = (await _store.LoadAsync()).FirstOrDefault(p => p.Id == item.Id)?.Clone()
+                             ?? item.Definition.Clone();
+            var (plan, validation) = await _validator.BuildPlanAsync(definition);
+            if (plan is null)
+            {
+                var details = string.Join("\n", validation.Issues
+                    .Where(i => i.Severity == PipelineIssueSeverity.Error)
+                    .Take(8)
+                    .Select(i => Loc.T("Pipeline.Validation." + i.Code)));
+                await _dialogs.ShowErrorAsync("Pipeline needs attention",
+                    "Fix the highlighted operations before running this pipeline.", details);
+                return;
+            }
+
+            try
+            {
+                await _runs.StartAsync(definition);
+                _notifications.Notify("Pipeline started", item.Definition.Name, NotificationSeverity.Info);
+            }
+            catch (PipelineValidationException ex)
+            {
+                var issue = ex.Validation.Issues.FirstOrDefault(i => i.Severity == PipelineIssueSeverity.Error);
+                await _dialogs.ShowErrorAsync("Pipeline needs attention",
+                    issue is null ? "Fix the highlighted operations before running this pipeline."
+                        : Loc.T("Pipeline.Validation." + issue.Code));
+            }
+            catch (Exception ex)
+            {
+                await _dialogs.ShowErrorAsync("Pipeline could not start", ex.Message, ex.ToString());
+            }
         }
-        catch (PipelineValidationException ex)
+        finally
         {
-            var issue = ex.Validation.Issues.FirstOrDefault(i => i.Severity == PipelineIssueSeverity.Error);
-            await _dialogs.ShowErrorAsync("Pipeline needs attention",
-                issue is null ? "Fix the highlighted operations before running this pipeline."
-                    : Loc.T("Pipeline.Validation." + issue.Code));
-        }
-        catch (Exception ex)
-        {
-            await _dialogs.ShowErrorAsync("Pipeline could not start", ex.Message, ex.ToString());
+            PipelineRunGuards.End(item.Id);
         }
     }
 
@@ -305,7 +382,7 @@ public sealed partial class PipelinesViewModel : ObservableObject, IDisposable
     {
         foreach (var pipeline in Pipelines)
         {
-            var run = _runs.Runs.FirstOrDefault(r => r.PipelineId == pipeline.Id);
+            var run = PipelineRunGuards.SelectDisplayRun(_runs.Runs, pipeline.Id);
             pipeline.RunText = run is null ? "" : run.State switch
             {
                 PipelineRunState.Running or PipelineRunState.Preparing =>

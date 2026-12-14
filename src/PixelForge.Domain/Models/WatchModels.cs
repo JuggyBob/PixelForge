@@ -8,6 +8,11 @@ public sealed class WatchFolderRule
     public string Name { get; set; } = "Watched folder";
     public string InputDirectory { get; set; } = "";
     public string OutputDirectory { get; set; } = "";
+    /// <summary>When true, processed outputs are written beside each watched
+    /// input file (JobService per-item semantics) instead of OutputDirectory.
+    /// Persisted additively in watch-folders.json; default false keeps files
+    /// written before this field existed loading as the old behavior.</summary>
+    public bool UseInputFolderAsOutput { get; set; }
     public bool IncludeSubdirectories { get; set; } = true;
     public bool IgnorePreviouslyProcessed { get; set; } = true;
     public bool IsEnabled { get; set; } = true;
@@ -31,8 +36,26 @@ public sealed class WatchFolderRule
         OperationKind.AudioProcess => "Audio tool",
         OperationKind.ImageProcess => "Image tool",
         OperationKind.VideoProcess => "Video tool",
+        OperationKind.OcrDocument => "OCR document",
+        OperationKind.GenerateImage => "Image generation",
         _ => "Processing"
     };
+
+    /// <summary>
+    /// DOM-13: enforces Operation == Settings.Operation (see
+    /// ProcessingJob.ValidatePair for why pairing is validated rather than
+    /// derived). A mismatched rule must be rejected by the watch boundary
+    /// instead of trusting whichever field a consumer happens to read.
+    /// </summary>
+    public ValidationResult ValidatePair()
+    {
+        if (Settings is null)
+            return ValidationResult.Failure("operation.settings_missing", "Watch rule settings are missing.");
+        return Settings.Operation == Operation
+            ? ValidationResult.Success()
+            : ValidationResult.Failure("operation.settings_mismatch",
+                $"Watch rule operation {Operation} does not match its settings operation {Settings.Operation}.");
+    }
 
     public string StatusText => !IsEnabled
         ? "Paused"
@@ -46,6 +69,7 @@ public sealed class WatchFolderRule
         Name = Name,
         InputDirectory = InputDirectory,
         OutputDirectory = OutputDirectory,
+        UseInputFolderAsOutput = UseInputFolderAsOutput,
         IncludeSubdirectories = IncludeSubdirectories,
         IgnorePreviouslyProcessed = IgnorePreviouslyProcessed,
         IsEnabled = IsEnabled,

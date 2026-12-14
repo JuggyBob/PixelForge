@@ -40,7 +40,12 @@ public sealed class FFprobeService
                 "-i", file.FullName
             ],
             Timeout = TimeSpan.FromSeconds(60),
-            MaxCapturedLines = 200_000
+            // FF-21: sane retention cap (was 200k lines). The JSON document
+            // is line-oriented, so a crafted chapter/tag-heavy file could
+            // otherwise retain an unbounded amount of text in memory. The
+            // infrastructure runner clamps captured lines independently;
+            // this cap keeps ffprobe's own ceiling honest too.
+            MaxCapturedLines = 10_000
         };
 
         var result = await _processRunner.RunAsync(request, cancellationToken);
@@ -124,6 +129,18 @@ public sealed class FFprobeService
             (width, height) = (height, width);
 
         var tags = GetTags(format);
+        // FF-20: record the real stream color fields. ColorSpace carries
+        // the actual color_space (never the pixel format); pix_fmt and the
+        // remaining color/SAR/timebase fields live in Tags until Domain
+        // gains typed fields (handed off: MediaInfo.PixFmt etc.).
+        var pixelFormatValue = GetString(video, "pix_fmt");
+        AddVideoTag(tags, "pix_fmt", pixelFormatValue);
+        AddVideoTag(tags, "color_space", GetString(video, "color_space"));
+        AddVideoTag(tags, "color_primaries", GetString(video, "color_primaries"));
+        AddVideoTag(tags, "color_transfer", GetString(video, "color_transfer"));
+        AddVideoTag(tags, "color_range", GetString(video, "color_range"));
+        AddVideoTag(tags, "sample_aspect_ratio", GetString(video, "sample_aspect_ratio"));
+        AddVideoTag(tags, "time_base", GetString(video, "time_base"));
         var videoCodec = GetString(video, "codec_name");
         var audioCodec = GetString(audio, "codec_name");
         var pixelFormat = GetString(video, "pix_fmt");
@@ -177,21 +194,45 @@ public sealed class FFprobeService
             AudioBitRate = ParseLong(GetString(audio, "bit_rate")),
             VideoBitRate = ParseLong(GetString(video, "bit_rate")),
             TotalBitRate = ParseLong(GetString(format, "bit_rate")),
-            HasAlpha = !string.IsNullOrWhiteSpace(pixelFormat) &&
-                       (pixelFormat.Contains("a", StringComparison.OrdinalIgnoreCase) ||
-                        pixelFormat.StartsWith("rgba", StringComparison.OrdinalIgnoreCase) ||
-                        pixelFormat.StartsWith("bgra", StringComparison.OrdinalIgnoreCase)),
+            HasAlpha = IsAlphaPixelFormat(pixelFormat),
             IsAnimated = category == MediaCategory.Image && formatId is "gif" or "webp" && (frameCount is null or > 1),
             IsVector = extension is ".svg" or ".svgz",
             FrameCount = frameCount,
             SubtitleStreamCount = subtitleCount,
             ChapterCount = chapterCount,
             RotationDegrees = normalizedRotation == 0 ? null : normalizedRotation,
-            ColorSpace = pixelFormat,
+            // FF-20: real color_space only; "unknown" means not reported.
+            ColorSpace = GetString(video, "color_space") is { } cs &&
+                         !string.Equals(cs, "unknown", StringComparison.OrdinalIgnoreCase) ? cs : null,
             Streams = streamInfos,
             Tags = tags,
             EngineId = EngineIds.FFmpeg
         };
+    }
+
+    private static void AddVideoTag(Dictionary<string, string> tags, string key, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value) &&
+            !string.Equals(value, "unknown", StringComparison.OrdinalIgnoreCase))
+            tags[key] = value;
+    }
+
+    // FF-20: exact alpha pixel-format recognition. The previous
+    // Contains('a') test false-positived on pal8 and hardware formats
+    // such as cuda/vaapi/d3d11va.
+    private static bool IsAlphaPixelFormat(string? pixelFormat)
+    {
+        if (string.IsNullOrWhiteSpace(pixelFormat)) return false;
+        var pf = pixelFormat.ToLowerInvariant();
+        return pf is "rgba" or "argb" or "bgra" or "abgr" or
+               "rgba64le" or "rgba64be" or "bgra64le" or "bgra64be" or
+               "argb64le" or "argb64be" or "abgr64le" or "abgr64be" or
+               "gbrap" or "gbrap10le" or "gbrap12le" or "gbrap16le" ||
+               pf.StartsWith("yuva", StringComparison.Ordinal) ||
+               pf.Contains("rgba", StringComparison.Ordinal) ||
+               pf.Contains("bgra", StringComparison.Ordinal) ||
+               pf.Contains("argb", StringComparison.Ordinal) ||
+               pf.Contains("abgr", StringComparison.Ordinal);
     }
 
     private static MediaCategory DetermineCategory(string formatName, string extension, IReadOnlyList<JsonElement> streams)
@@ -212,29 +253,38 @@ public sealed class FFprobeService
         return MediaCategory.Unknown;
     }
 
+    // FF-20: exact comma-token matching on format_name instead of
+    // substring Contains, which false-matched names merely containing
+    // e.g. "mov" or "avi" as a substring.
     private static string? ResolveFormatId(string formatName, string extension)
     {
         var extFormat = FormatCatalog.FindByExtension(extension);
-        if (formatName.Contains("matroska", StringComparison.OrdinalIgnoreCase))
+        var tokens = new HashSet<string>(
+            (formatName ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => t.ToLowerInvariant()),
+            StringComparer.Ordinal);
+        if (tokens.Contains("matroska"))
             return extension == ".webm" ? "webm" : "mkv";
-        if (formatName.Contains("webm", StringComparison.OrdinalIgnoreCase)) return "webm";
-        if (formatName.Contains("mp4", StringComparison.OrdinalIgnoreCase) ||
-            formatName.Contains("mov", StringComparison.OrdinalIgnoreCase) ||
-            formatName.Contains("m4a", StringComparison.OrdinalIgnoreCase))
+        if (tokens.Contains("webm")) return "webm";
+        if (tokens.Contains("mp4") || tokens.Contains("mov") || tokens.Contains("m4a") ||
+            tokens.Contains("3gp") || tokens.Contains("3g2") || tokens.Contains("mj2"))
         {
             if (extension == ".m4a") return "m4a";
             if (extension is ".mov" or ".qt") return "mov";
+            // No separate 3gp/3g2 catalog formats exist; the MP4 family
+            // entry covers them (extension-based .3gp maps to mp4 there).
             return "mp4";
         }
 
-        if (formatName.Contains("avi", StringComparison.OrdinalIgnoreCase)) return "avi";
-        if (formatName.Contains("mp3", StringComparison.OrdinalIgnoreCase)) return "mp3";
-        if (formatName.Contains("wav", StringComparison.OrdinalIgnoreCase)) return "wav";
-        if (formatName.Contains("flac", StringComparison.OrdinalIgnoreCase)) return "flac";
-        if (formatName.Contains("aac", StringComparison.OrdinalIgnoreCase)) return "aac";
-        if (formatName.Contains("ogg", StringComparison.OrdinalIgnoreCase))
+        if (tokens.Contains("avi")) return "avi";
+        if (tokens.Contains("mp3")) return "mp3";
+        if (tokens.Contains("wav")) return "wav";
+        if (tokens.Contains("flac")) return "flac";
+        if (tokens.Contains("aac")) return "aac";
+        if (tokens.Contains("ogg"))
             return extension == ".opus" ? "opus" : "ogg";
-        if (formatName.Contains("gif", StringComparison.OrdinalIgnoreCase)) return "gif";
+        if (tokens.Contains("opus")) return "opus";
+        if (tokens.Contains("gif")) return "gif";
         return extFormat?.Id;
     }
 
@@ -318,15 +368,21 @@ public sealed class FFprobeService
     private static int? TryInt(string? value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i) ? i : null;
 
+    // FF-20: "0/1" (and any non-positive result) is ffprobe's unknown
+    // sentinel, not a real 0 fps; returning null lets callers fall back
+    // from avg_frame_rate to r_frame_rate.
     private static double? ParseRational(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value == "0/0") return null;
         var parts = value.Split('/');
+        double? result = null;
         if (parts.Length == 2 &&
             double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var numerator) &&
             double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var denominator) &&
             denominator != 0)
-            return numerator / denominator;
-        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
+            result = numerator / denominator;
+        else if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            result = d;
+        return result is > 0 ? result : null;
     }
 }

@@ -27,8 +27,10 @@ public sealed partial class VideoUpscalerPage : Page, ILocalizationAwarePage
         base.OnNavigatedTo(e);
         try
         {
+            // CAI-18: defaults are applied once by InitializeAsync; re-applying
+            // them on every navigation (when no files are staged) silently
+            // reset the user's in-session choices.
             await ViewModel.InitializeAsync();
-            if (ViewModel.Files.Count == 0) ViewModel.ApplyDefaults();
         }
         catch
         {

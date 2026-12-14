@@ -79,13 +79,13 @@
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="Auto" />
                                                             </Grid.ColumnDefinitions>
-                                                            <TextBlock Text="{Binding Name, Converter={StaticResource Localize}}" FontSize="12" FontWeight="SemiBold"
+                                                            <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold"
                                                                        TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Grid.Column="1" Text="{Binding StateText, Converter={StaticResource Localize}}" FontSize="10"
+                                                            <TextBlock Grid.Column="1" Text="{Binding StateText}" FontSize="10"
                                                                        Foreground="{ThemeResource AccentTextBrush}" />
                                                         </Grid>
                                                         <ProgressBar Minimum="0" Maximum="100" Value="{Binding Progress}" Height="4" />
-                                                        <TextBlock Text="{Binding ProgressText, Converter={StaticResource Localize}}" FontSize="10"
+                                                        <TextBlock Text="{Binding ProgressText}" FontSize="10"
                                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                                             <Button loc:Loc.Content="Pause" Style="{StaticResource SubtleButtonStyle}"
@@ -129,17 +129,17 @@
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="Auto" />
                                                             </Grid.ColumnDefinitions>
-                                                            <TextBlock Text="{Binding Title, Converter={StaticResource Localize}}" FontSize="12"
+                                                            <TextBlock Text="{Binding Title}" FontSize="12"
                                                                        FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Grid.Column="1" Text="{Binding StateText, Converter={StaticResource Localize}}" FontSize="10"
+                                                            <TextBlock Grid.Column="1" Text="{Binding StateText}" FontSize="10"
                                                                        Foreground="{ThemeResource AccentTextBrush}" />
                                                         </Grid>
                                                         <ProgressBar Minimum="0" Maximum="100" Value="{Binding Progress}"
                                                                      Height="4" />
                                                         <Grid>
-                                                            <TextBlock Text="{Binding ProgressText, Converter={StaticResource Localize}}" FontSize="10"
+                                                            <TextBlock Text="{Binding ProgressText}" FontSize="10"
                                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                            <TextBlock Text="{Binding Detail, Converter={StaticResource Localize}}" FontSize="10"
+                                                            <TextBlock Text="{Binding Detail}" FontSize="10"
                                                                        HorizontalAlignment="Right"
                                                                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                                        TextTrimming="CharacterEllipsis" MaxWidth="220" />
@@ -171,7 +171,7 @@
                                             <Grid ColumnSpacing="10" Padding="2,8" Margin="0,0,4,0"
                                                   BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1"
                                                   AutomationProperties.AutomationId="NotificationHistoryItem"
-                                                  AutomationProperties.Name="{Binding AccessibleName, Converter={StaticResource Localize}}">
+                                                  AutomationProperties.Name="{Binding AccessibleName}">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto" />
                                                     <ColumnDefinition Width="*" />
@@ -189,15 +189,20 @@
                                                             <ColumnDefinition Width="*" />
                                                             <ColumnDefinition Width="Auto" />
                                                         </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="{Binding Title, Converter={StaticResource Localize}}" FontSize="12"
+                                                        <TextBlock Text="{Binding Title}" FontSize="12"
                                                                    FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                        <TextBlock Grid.Column="1" Text="{Binding TimeText, Converter={StaticResource Localize}}" FontSize="10"
+                                                        <TextBlock Grid.Column="1" Text="{Binding TimeText}" FontSize="10"
                                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                                     </Grid>
-                                                    <TextBlock Text="{Binding Message, Converter={StaticResource Localize}}" FontSize="11"
+                                                    <TextBlock Text="{Binding Message}" FontSize="11"
                                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                                TextWrapping="Wrap" MaxLines="3"
                                                                TextTrimming="CharacterEllipsis" />
+                                                    <Button Content="{Binding ActionLabel}" Style="{StaticResource SubtleButtonStyle}"
+                                                            Command="{Binding ActionCommand}"
+                                                            Visibility="{Binding ActionLabel, Converter={StaticResource StringToVisibility}}"
+                                                            HorizontalAlignment="Left" Margin="0,2,0,0"
+                                                            AutomationProperties.AutomationId="NotificationAction" />
                                                 </StackPanel>
                                                 <Button Grid.Column="2" Style="{StaticResource SubtleButtonStyle}"
                                                         Width="28" Height="28" MinWidth="28" MinHeight="28" Padding="0"
@@ -285,6 +290,43 @@
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE71E;" />
                     </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="AIImagesNav" loc:Loc.Content="AI Images" Tag="AIImages" AutomationProperties.AutomationId="NavAIImages">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8B9;" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.MenuItems>
+                        <NavigationViewItem x:Name="AIImagesCreateNav" loc:Loc.Content="Create" Tag="AIImages:Create" AutomationProperties.AutomationId="NavAIImagesCreate">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE710;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                        <NavigationViewItem x:Name="AIImagesEditNav" loc:Loc.Content="Edit" Tag="AIImages:Edit" AutomationProperties.AutomationId="NavAIImagesEdit">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE70F;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                        <NavigationViewItem x:Name="AIImagesTransformNav" loc:Loc.Content="Transform" Tag="AIImages:Transform" AutomationProperties.AutomationId="NavAIImagesTransform">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE8D4;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                        <NavigationViewItem x:Name="AIImagesInpaintNav" loc:Loc.Content="Inpaint" Tag="AIImages:Inpaint" AutomationProperties.AutomationId="NavAIImagesInpaint">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE76A;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                        <NavigationViewItem x:Name="AIImagesExtendNav" loc:Loc.Content="Extend" Tag="AIImages:Extend" AutomationProperties.AutomationId="NavAIImagesExtend">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE8A7;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                        <NavigationViewItem x:Name="AIImagesReferenceNav" loc:Loc.Content="Reference" Tag="AIImages:Reference" AutomationProperties.AutomationId="NavAIImagesReference">
+                            <NavigationViewItem.Icon>
+                                <FontIcon Glyph="&#xE8A5;" />
+                            </NavigationViewItem.Icon>
+                        </NavigationViewItem>
+                    </NavigationViewItem.MenuItems>
                 </NavigationViewItem>
                 <NavigationViewItem x:Name="VideoUpscalerNav" loc:Loc.Content="Video Upscaler" Tag="VideoUpscaler" AutomationProperties.AutomationId="NavVideoUpscaler">
                     <NavigationViewItem.Icon>

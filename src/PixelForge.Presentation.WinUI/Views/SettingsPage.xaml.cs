@@ -128,6 +128,7 @@ public sealed partial class SettingsPage : Page, ILocalizationAwarePage
     private static void OpenUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return;
+        if (!Services.SafeFileOpen.IsSafeExternalUrl(url)) return;
         try
         {
             Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });

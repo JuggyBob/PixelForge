@@ -20,7 +20,6 @@ public sealed record EncoderDefinition
     public IReadOnlyList<string> ContainerIds { get; init; } = [];
     public string? Notes { get; init; }
     public int Priority { get; init; } = 50;
-    public string? FfmpegCodecName { get; init; }
 }
 
 public sealed record CodecDefinition
@@ -246,7 +245,7 @@ public static class CodecCatalog
         Id = "alac", DisplayName = "ALAC (Apple Lossless)", TechnicalId = "alac", Kind = CodecKind.Audio, SortOrder = 70,
         Encoders =
         [
-            Enc("alac", "ALAC (software)", "alac", CodecKind.Audio, ["m4a", "mov", "mkv"], 40,
+            Enc("alac", "ALAC (software)", "alac", CodecKind.Audio, ["m4a", "mp4", "mov", "mkv"], 40,
                 RateControlCapabilities.Lossless, false, null, null, null, null, null, null, 1)
         ]
     };
@@ -268,20 +267,31 @@ public static class CodecCatalog
             .GroupBy(e => e.Id, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-    public static CodecDefinition? FindVideoCodec(string? id) =>
-        id is null ? null : VideoById.GetValueOrDefault(id);
+    // DOM-08: all Find* methods share CatalogLookup normalization (trim +
+    // OrdinalIgnoreCase dictionaries; null/whitespace -> null).
+    public static CodecDefinition? FindVideoCodec(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null ? null : VideoById.GetValueOrDefault(value);
+    }
 
-    public static CodecDefinition? FindAudioCodec(string? id) =>
-        id is null ? null : AudioById.GetValueOrDefault(id);
+    public static CodecDefinition? FindAudioCodec(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null ? null : AudioById.GetValueOrDefault(value);
+    }
 
-    public static EncoderDefinition? FindEncoder(string? id) =>
-        id is null ? null : EncodersById.GetValueOrDefault(id);
+    public static EncoderDefinition? FindEncoder(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null ? null : EncodersById.GetValueOrDefault(value);
+    }
 
     public static CodecDefinition? FindCodecByStreamName(string? name, CodecKind kind)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
         var list = kind == CodecKind.Video ? VideoCodecs : AudioCodecs;
-        return list.FirstOrDefault(c => string.Equals(c.TechnicalId, name, StringComparison.OrdinalIgnoreCase));
+        return list.FirstOrDefault(c => string.Equals(c.TechnicalId, name.Trim(), StringComparison.OrdinalIgnoreCase));
     }
 
     public static IReadOnlyList<CodecDefinition> GetVideoCodecsForContainer(string containerId) =>

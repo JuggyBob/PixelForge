@@ -58,8 +58,12 @@ public static class NcnnRuntimeCatalog
 
     public static readonly IReadOnlyList<NcnnRuntimeDescriptor> All = [Waifu2x, RealCugan];
 
-    public static NcnnRuntimeDescriptor? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id)
+    // DOM-08: shared normalization (trim + OrdinalIgnoreCase), Id-only.
+    public static NcnnRuntimeDescriptor? Find(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null
             ? null
-            : All.FirstOrDefault(r => string.Equals(r.Id, id, StringComparison.OrdinalIgnoreCase));
+            : All.FirstOrDefault(r => string.Equals(r.Id, value, StringComparison.OrdinalIgnoreCase));
+    }
 }

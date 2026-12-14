@@ -37,6 +37,10 @@ public sealed record ModelDescriptor
     public bool IsAnime { get; init; }
     public bool IsRecommended { get; init; }
     public ModelTask Task { get; init; } = ModelTask.ImageUpscale;
+    /// <summary>True when the model always outputs the midpoint frame (the timestep is baked in); only 2x frame-rate conversion is valid for such a model.</summary>
+    public bool InterpolationMidpointOnly { get; init; }
+    /// <summary>True when the model's frame inputs (and its output) use BGR channel order instead of RGB, so the feeder must swap R/B on the way in and back on the way out.</summary>
+    public bool InterpolationExpectsBgrChannels { get; init; }
     public int InputSizeMultiple { get; init; } = 1;
     public int DefaultTileSize { get; init; } = 256;
     public int DefaultOverlap { get; init; } = 32;
@@ -89,6 +93,9 @@ public sealed record GpuInfo
     public required string Name { get; init; }
     public string? DriverVersion { get; init; }
     public long? AdapterMemoryBytes { get; init; }
+    /// <summary>True when the size came from DXGI (exact 64-bit) rather than
+    /// WMI AdapterRAM (32-bit, wraps/clamps at 4 GB).</summary>
+    public bool MemoryIsExact { get; init; }
     public string? Vendor { get; init; }
 }
 

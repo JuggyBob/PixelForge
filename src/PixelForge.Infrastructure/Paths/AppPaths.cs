@@ -64,7 +64,8 @@ public sealed class AppPaths : IAppPaths
                 try
                 {
                     if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
-                    if (Directory.GetLastWriteTimeUtc(dir) < cutoff)
+                    if (Directory.GetLastWriteTimeUtc(dir) < cutoff &&
+                        !DirectoryContainsReparseOrRecentEntry(dir, cutoff))
                     {
                         Directory.Delete(dir, recursive: true);
                     }
@@ -100,5 +101,45 @@ public sealed class AppPaths : IAppPaths
         {
             // Cleanup must never prevent startup.
         }
+    }
+
+    /// <summary>
+    /// INFRA-01: a stale temp directory may be deleted recursively only when
+    /// the walk proves it contains no reparse point (a nested junction must
+    /// never redirect the delete outside the temp tree) and no entry touched
+    /// at/after the cutoff (a long-running job's active workspace has an old
+    /// directory mtime but fresh files). Anything unprovable is left alone.
+    /// </summary>
+    private static bool DirectoryContainsReparseOrRecentEntry(string dir, DateTime cutoff)
+    {
+        var pending = new Stack<string>();
+        pending.Push(dir);
+        var inspected = 0;
+        while (pending.Count > 0)
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(pending.Pop()))
+            {
+                if (++inspected > 20000) return true;
+                FileAttributes attributes;
+                try
+                {
+                    attributes = File.GetAttributes(entry);
+                }
+                catch
+                {
+                    return true;
+                }
+
+                if ((attributes & FileAttributes.ReparsePoint) != 0) return true;
+                var isDirectory = (attributes & FileAttributes.Directory) != 0;
+                var modified = isDirectory
+                    ? Directory.GetLastWriteTimeUtc(entry)
+                    : File.GetLastWriteTimeUtc(entry);
+                if (modified >= cutoff) return true;
+                if (isDirectory) pending.Push(entry);
+            }
+        }
+
+        return false;
     }
 }

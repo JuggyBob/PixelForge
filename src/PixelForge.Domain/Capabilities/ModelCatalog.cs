@@ -33,6 +33,36 @@ public static class ModelCatalog
         IsRecommended = true
     };
 
+    public static readonly ModelDescriptor UltraSharp4x = new()
+    {
+        Id = "4x-ultrasharp",
+        Name = "4x UltraSharp",
+        Version = "ONNX export (fp32, opset 17)",
+        Architecture = "ESRGAN RRDB (23 blocks)",
+        IntendedUse = "Maximum-detail photographic upscaling",
+        ScaleFactor = 4,
+        FileName = "4x-UltraSharp-fp32-opset17.onnx",
+        FileSizeBytes = 67_002_795,
+        Sha256 = "C83E0BF4FE1051EC7F2330614AA2EDEF0AD589D59C718934897A93459B180DD1",
+        DownloadUrl = "https://huggingface.co/Kim2091/UltraSharp/resolve/main/ONNX/4x-UltraSharp-fp32-opset17.onnx",
+        SourceUrl = "https://huggingface.co/Kim2091/UltraSharp",
+        LicenseName = "CC-BY-NC-SA-4.0",
+        LicenseUrl = "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+        SourceDescription = "fp32 ONNX export (opset 17) published by Kim2091 in the UltraSharp repository.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "RGB float32, NCHW, dynamic height and width, values 0–1",
+        OutputDescription = "RGB float32, 4× height and width",
+        SupportsDynamicInput = true,
+        SupportsStillImage = true,
+        SupportsVideoFrames = true,
+        DefaultTileSize = 256,
+        DefaultOverlap = 32,
+        Tags = ["Photo", "4×", "Detail"],
+        Notes = "Maximum-detail ESRGAN RRDB variant; tile defaults mirror Real-ESRGAN x4plus (256, overlap 32). CPU inference verified; DirectML unverified. Licence CC-BY-NC-SA-4.0 is non-commercial: this model must not be used for commercial purposes.",
+        SortOrder = 15
+    };
+
     public static readonly ModelDescriptor RealEsrganX2Plus = new()
     {
         Id = "realesrgan-x2plus",
@@ -110,6 +140,36 @@ public static class ModelCatalog
         Tags = ["General", "4×", "Fast"],
         Notes = "A compact model that is a good default when speed matters more than maximum detail.",
         SortOrder = 40
+    };
+
+    public static readonly ModelDescriptor RealEsrganGeneralWdnX4V3 = new()
+    {
+        Id = "realesrgan-general-wdn-x4v3",
+        Name = "Real-ESRGAN General WDN x4v3",
+        Version = "x4v3 WDN variant · ONNX export",
+        Architecture = "SRVGGNetCompact (x4, denoising)",
+        IntendedUse = "Noisy or compressed general photographs, screenshots and mixed content",
+        ScaleFactor = 4,
+        FileName = "realesr-general-wdn-x4v3.onnx",
+        FileSizeBytes = 4_866_418,
+        Sha256 = "1A94B28646B806071CF2D8D2D28D71E7F4B0CFC375536AA00C6C70856F115ECE",
+        DownloadUrl = "https://huggingface.co/vikasghodke/real-esrgan-onnx/resolve/main/onnx/realesr-general-wdn-x4v3.onnx",
+        SourceUrl = "https://github.com/xinntao/Real-ESRGAN",
+        LicenseName = "BSD-3-Clause",
+        LicenseUrl = RealEsrganLicenseUrl,
+        SourceDescription = "ONNX export published by vikasghodke in real-esrgan-onnx (onnx/realesr-general-wdn-x4v3.onnx); the wavelet-denoising (WDN) variant of the general x4v3 model. Distinct weights from realesr-general-x4v3: different file name, size and SHA-256.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "RGB float32, NCHW, dynamic height and width, values 0–1",
+        OutputDescription = "RGB float32, 4× height and width",
+        SupportsDynamicInput = true,
+        SupportsStillImage = true,
+        SupportsVideoFrames = true,
+        DefaultTileSize = 512,
+        DefaultOverlap = 32,
+        Tags = ["General", "4×", "Denoise"],
+        Notes = "Wavelet-denoising variant of the compact general x4v3 model, intended for noisy or compressed inputs rather than clean sources. Tile defaults mirror Real-ESRGAN General x4 v3 (512, overlap 32). CPU inference verified; DirectML unverified.",
+        SortOrder = 41
     };
 
     public static readonly ModelDescriptor RealEsrganAnimeVideoV3 = new()
@@ -375,6 +435,66 @@ public static class ModelCatalog
         SortOrder = 81
     };
 
+    public static readonly ModelDescriptor SwinIrMx4Gan = new()
+    {
+        Id = "swinir-m-x4-gan",
+        Name = "SwinIR-M x4 GAN (dynamic)",
+        Version = "M x4 GAN checkpoint · ONNX export",
+        Architecture = "SwinIR-M GAN (BSRGAN/DFO training)",
+        IntendedUse = "Faithful restoration of real-world photos with compression artifacts and noise",
+        ScaleFactor = 4,
+        FileName = "swinir-m-x4-gan.onnx",
+        FileSizeBytes = 61_316_800,
+        Sha256 = "50A7B6FCAAD6C4F342C5E1D059916A3E5D48E89D1D311270A476A7CE6A2EA09F",
+        DownloadUrl = "https://huggingface.co/rocca/swin-ir-onnx/resolve/main/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.onnx",
+        SourceUrl = "https://github.com/JingyunLiang/SwinIR",
+        LicenseName = "Apache-2.0",
+        LicenseUrl = "https://github.com/JingyunLiang/SwinIR/blob/main/LICENSE",
+        SourceDescription = "ONNX export (003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN) published in the rocca/swin-ir-onnx repository; upstream SwinIR project by JingyunLiang. Unlike the fixed-shape SwinIR Real-SR x4 entry, this export accepts dynamic input sizes.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "RGB float32, NCHW, dynamic height and width, values 0–1",
+        OutputDescription = "RGB float32, 4× height and width",
+        SupportsDynamicInput = true,
+        SupportsStillImage = true,
+        SupportsVideoFrames = false,
+        DefaultTileSize = 64,
+        DefaultOverlap = 8,
+        Tags = ["Photo", "4×", "Transformer", "Restoration"],
+        Notes = "Dynamic-input SwinIR-M GAN trained with BSRGAN/DFO degradations for faithful restoration of compressed, noisy real-world photos. Tile defaults deliberately mirror the existing SwinIR entry (64, overlap 8) rather than a larger RRDB-style tile, keeping transformer tile memory conservative; the dynamic export still accepts other sizes. CPU inference verified; DirectML unverified.",
+        SortOrder = 82
+    };
+
+    public static readonly ModelDescriptor Span4xKendata = new()
+    {
+        Id = "span-4x-kendata",
+        Name = "SPAN 4x Kendata",
+        Version = "ONNX export (fp32)",
+        Architecture = "SPAN (48ch)",
+        IntendedUse = "Clean, faithful 4× upscaling for photographs with minimal artifacts",
+        ScaleFactor = 4,
+        FileName = "4xSPANkendata_fp32.onnx",
+        FileSizeBytes = 1_718_947,
+        Sha256 = "7478C40953A5902EFD785EF1FE8E07A8BB7E7EE9B1977273550813CEEFAE6348",
+        DownloadUrl = "https://raw.githubusercontent.com/terrainer/AI-Upscaling-Models/main/4xSPANkendata/4xSPANkendata_fp32.onnx",
+        SourceUrl = "https://openmodeldb.info/models/4xSPANkendata",
+        LicenseName = "CC-BY-SA-4.0",
+        LicenseUrl = "https://creativecommons.org/licenses/by-sa/4.0/",
+        SourceDescription = "fp32 ONNX export published in terrainer/AI-Upscaling-Models (4xSPANkendata/4xSPANkendata_fp32.onnx); model documented on OpenModelDB.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "RGB float32, NCHW, dynamic height and width, values 0–1",
+        OutputDescription = "RGB float32, 4× height and width",
+        SupportsDynamicInput = true,
+        SupportsStillImage = true,
+        SupportsVideoFrames = false,
+        DefaultTileSize = 256,
+        DefaultOverlap = 16,
+        Tags = ["Photo", "4×", "Faithful", "Fast"],
+        Notes = "At 1,718,947 bytes (~1.7 MB) this is a tiny 4× photo model with almost no download or storage cost. Tile defaults mirror the existing SPAN entry (256, overlap 16). CPU inference verified; DirectML unverified.",
+        SortOrder = 83
+    };
+
     public static readonly ModelDescriptor ScunetGan = new()
     {
         Id = "scunet-gan",
@@ -469,16 +589,142 @@ public static class ModelCatalog
         SortOrder = 100
     };
 
+    public static readonly ModelDescriptor RifeV426X2 = new()
+    {
+        Id = "rife-v4.26-x2",
+        Name = "RIFE v4.26 x2",
+        Version = "4.26 (2024)",
+        Architecture = "IFNet, lightweight frame interpolation (midpoint-only x2 export)",
+        IntendedUse = "Newest RIFE midpoint interpolation; fastest option for 2x frame-rate conversion",
+        ScaleFactor = 1,
+        FileName = "rife_v426_x2.onnx",
+        FileSizeBytes = 22_808_987,
+        Sha256 = "51dde376c8bd71baab7ffab7e436188b5493f8e5e0308b6b05b0f3c700ae2737",
+        DownloadUrl = "https://huggingface.co/Gaurox/frameshift-models/resolve/main/rife/rife_v426_x2.onnx",
+        SourceUrl = "https://github.com/hzwer/Practical-RIFE",
+        LicenseName = "MIT",
+        LicenseUrl = "https://github.com/hzwer/Practical-RIFE/blob/main/LICENSE",
+        SourceDescription = "ONNX export of Practical-RIFE 4.26 x2, distributed in the Gaurox/frameshift-models repository. The upstream Practical-RIFE project (hzwer) publishes the code and model weights under the MIT licence.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "Two RGB float32 NCHW frames (img0/img1), no timestep input; height and width must be multiples of 64",
+        OutputDescription = "One RGB float32 NCHW midpoint frame",
+        SupportsDynamicInput = true,
+        SupportsStillImage = false,
+        SupportsVideoFrames = true,
+        Task = ModelTask.FrameInterpolation,
+        InterpolationMidpointOnly = true,
+        InputSizeMultiple = 64,
+        DefaultTileSize = 0,
+        Tags = ["Interpolation", "2x", "Fast"],
+        Notes = "Midpoint-only (2x only): this export always outputs the frame halfway between its two inputs, so only 2x frame-rate conversion is valid. Height and width are padded to multiples of 64. Used only for frame interpolation; it does not upscale resolution. CPU inference verified; DirectML unverified.",
+        SortOrder = 101
+    };
+
+    public static readonly ModelDescriptor IfrNetBVimeo = new()
+    {
+        Id = "ifrnet-b-vimeo",
+        Name = "IFRNet-B (Vimeo90K)",
+        Version = "Vimeo90K · ONNX export (opset 18)",
+        Architecture = "IFRNet (Intermediate Feature Refine Network)",
+        IntendedUse = "Alternate interpolation engine; strong general motion, slower than RIFE on CPU",
+        ScaleFactor = 1,
+        FileName = "ifrnet-vimeo.onnx",
+        FileSizeBytes = 20_096_394,
+        Sha256 = "2de41daa38d8432997fcb2e747d2fb5b4b8a5c01b9f6edd7066b225c4eab0955",
+        DownloadUrl = "https://raw.githubusercontent.com/NoonLicht/MoonApp-IFRNet-ONNX/main/ifrnet-vimeo.onnx",
+        SourceUrl = "https://github.com/ltkong218/IFRNet",
+        LicenseName = "MIT",
+        LicenseUrl = "https://github.com/ltkong218/IFRNet/blob/main/LICENSE",
+        SourceDescription = "ONNX converted from the official MIT weights by NoonLicht/MoonApp-IFRNet-ONNX; the upstream IFRNet project (ltkong218/IFRNet) is MIT-licensed.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "Two RGB float32 NCHW frames plus a timestep; height and width must be multiples of 64",
+        OutputDescription = "One RGB float32 NCHW intermediate frame at the requested timestep",
+        SupportsDynamicInput = true,
+        SupportsStillImage = false,
+        SupportsVideoFrames = true,
+        Task = ModelTask.FrameInterpolation,
+        InputSizeMultiple = 64,
+        DefaultTileSize = 0,
+        Tags = ["Interpolation", "Quality", "General"],
+        Notes = "Alternate interpolation engine with a timestep input, so 2x, 3x and 4x frame-rate conversion are all valid. Slower than RIFE on CPU. Used only for frame interpolation; it does not upscale resolution. CPU inference verified; DirectML unverified.",
+        SortOrder = 102
+    };
+
+    public static readonly ModelDescriptor EmaVfiSmall = new()
+    {
+        Id = "ema-vfi-small",
+        Name = "EMA-VFI Small",
+        Version = "Small · dynamic ONNX export (opset 17)",
+        Architecture = "EMA-VFI-Small (efficient attention)",
+        IntendedUse = "Highest-quality interpolation for general motion; slower than RIFE",
+        ScaleFactor = 1,
+        FileName = "ema-vfi-small.onnx",
+        FileSizeBytes = 58_503_505,
+        Sha256 = "a2f58ae6bf9326b71012eb0f4a7bd19ce2c5e53e83f0dc98ff9342fdf32928c8",
+        // Hosted on Hugging Face (JuggyBob/ema-vfi-small); SHA-256 pin above
+        // is verified by the downloader on install.
+        DownloadUrl = "https://huggingface.co/JuggyBob/ema-vfi-small/resolve/main/ema-vfi-small.onnx",
+        SourceUrl = "https://github.com/MCG-NJU/EMA-VFI",
+        LicenseName = "Apache-2.0",
+        LicenseUrl = "https://github.com/MCG-NJU/EMA-VFI/blob/main/LICENSE",
+        SourceDescription = "Dynamic-shape ONNX export (opset 17) of the official WAS EMA-VFI Small weights (ours_small); upstream project MCG-NJU/EMA-VFI.",
+        ProviderSupport = "CPU validated · DirectML unverified",
+        VerificationStatus = "CPU inference verified; DirectML unverified",
+        InputDescription = "Single BGR float32 NCHW input [1,6,H,W] concatenating two frames, plus a fixed timestep of 0.5; height and width must be multiples of 64",
+        OutputDescription = "One BGR float32 NCHW midpoint frame",
+        SupportsDynamicInput = true,
+        SupportsStillImage = false,
+        SupportsVideoFrames = true,
+        Task = ModelTask.FrameInterpolation,
+        InterpolationMidpointOnly = true,
+        InterpolationExpectsBgrChannels = true,
+        InputSizeMultiple = 64,
+        DefaultTileSize = 0,
+        Tags = ["Interpolation", "Quality", "Efficient"],
+        Notes = "Midpoint-only (2x only) with a fixed 0.5 timestep: only 2x frame-rate conversion is valid. Exported from the official WAS EMA-VFI Small weights as a dynamic-shape ONNX (opset 17); the feeder pads height and width to multiples of 64 and swaps channels to BGR. Used only for frame interpolation; it does not upscale resolution. CPU inference verified; DirectML unverified.",
+        SortOrder = 103
+    };
+
     public static readonly IReadOnlyList<ModelDescriptor> All =
     [
-        RealEsrganX4Plus, RealEsrganX2Plus, RealEsrganX4PlusAnime, RealEsrganGeneralX4V3,
-        RealEsrganAnimeVideoV3, Waifu2xCunet, Waifu2xUpconvAnime, Waifu2xUpconvPhoto,
-        RealCuganSe, RealCuganPro, SwinIrRealSrX4, Span4xNomosUni, ScunetGan, NafnetGoPro, Rife425Lite
+        RealEsrganX4Plus, UltraSharp4x, RealEsrganX2Plus, RealEsrganX4PlusAnime, RealEsrganGeneralX4V3,
+        RealEsrganGeneralWdnX4V3, RealEsrganAnimeVideoV3, Waifu2xCunet, Waifu2xUpconvAnime, Waifu2xUpconvPhoto,
+        RealCuganSe, RealCuganPro, SwinIrRealSrX4, Span4xNomosUni, SwinIrMx4Gan, Span4xKendata,
+        ScunetGan, NafnetGoPro, Rife425Lite, RifeV426X2, IfrNetBVimeo, EmaVfiSmall
     ];
 
-    public static ModelDescriptor? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id) ? null : All.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+    // DOM-08: shared normalization (trim + OrdinalIgnoreCase). Id-only: model
+    // descriptors have no alias vocabulary, so FindById-style alias indexing
+    // does not apply here.
+    public static ModelDescriptor? Find(string? id)
+    {
+        var value = CatalogLookup.NormalizeId(id);
+        return value is null
+            ? null
+            : All.FirstOrDefault(m => string.Equals(m.Id, value, StringComparison.OrdinalIgnoreCase));
+    }
 
-    public static ModelDescriptor? FindByFileName(string fileName) =>
-        All.FirstOrDefault(m => string.Equals(Path.GetFileName(m.FileName), Path.GetFileName(fileName), StringComparison.OrdinalIgnoreCase));
+    /// <summary>
+    /// DOM-11: first descriptor (in <see cref="All"/> order) whose file name
+    /// matches. Several descriptors intentionally share one package file
+    /// name (e.g. the waifu2x NCNN zip); use <see cref="FindAllByFileName"/>
+    /// when every match is needed. Matching is on the bare file name,
+    /// trimmed and OrdinalIgnoreCase.
+    /// </summary>
+    public static ModelDescriptor? FindByFileName(string? fileName)
+    {
+        var all = FindAllByFileName(fileName);
+        return all.Count > 0 ? all[0] : null;
+    }
+
+    /// <summary>All descriptors sharing <paramref name="fileName"/> (DOM-11), in catalog order.</summary>
+    public static IReadOnlyList<ModelDescriptor> FindAllByFileName(string? fileName)
+    {
+        var value = CatalogLookup.NormalizeId(fileName);
+        if (value is null) return [];
+        var name = Path.GetFileName(value);
+        return All.Where(m => string.Equals(Path.GetFileName(m.FileName), name, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
 }

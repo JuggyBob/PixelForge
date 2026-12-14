@@ -133,7 +133,7 @@
                         <Border Background="{ThemeResource DropZoneBackgroundBrush}" BorderBrush="{ThemeResource DropZoneBorderBrush}"
                                 BorderThickness="1" CornerRadius="9"
                                 Visibility="{Binding HasPages, Converter={StaticResource InverseBoolToVisibility}}">
-                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="440">
+                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="640">
                                 <Border Background="{ThemeResource AccentSubtleBrush}" Width="62" Height="62" CornerRadius="16"
                                         HorizontalAlignment="Center">
                                     <FontIcon Glyph="&#xE8A5;" FontSize="28" Foreground="{ThemeResource AccentTextBrush}" />
@@ -142,22 +142,17 @@
                                            HorizontalAlignment="Center" />
                                 <TextBlock loc:Loc.Text="Add one or more images, or scan a folder. Pages keep the order shown here and are combined into a single DOCX."
                                            Style="{StaticResource SecondaryTextStyle}" TextAlignment="Center" />
-                                <Grid ColumnSpacing="8" MaxWidth="440" HorizontalAlignment="Stretch">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
                                     <Button loc:Loc.Content="Choose images" Style="{StaticResource PrimaryButtonStyle}"
-                                            Command="{Binding AddImagesCommand}" HorizontalAlignment="Stretch" />
-                                    <Button Grid.Column="1" loc:Loc.Content="Paste" Style="{StaticResource SecondaryButtonStyle}"
-                                            Command="{Binding PasteImagesCommand}" HorizontalAlignment="Stretch"
+                                            Command="{Binding AddImagesCommand}" />
+                                    <Button loc:Loc.Content="Paste" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding PasteImagesCommand}"
                                             loc:Loc.ToolTip="Paste pages from the clipboard"
                                             loc:Loc.AutomationName="Paste OCR pages"
                                             loc:Loc.HelpText="Paste a clipboard image or image files copied from File Explorer (Ctrl+V)." />
-                                    <Button Grid.Column="2" loc:Loc.Content="Scan a folder" Style="{StaticResource SecondaryButtonStyle}"
-                                            Command="{Binding ScanFolderCommand}" HorizontalAlignment="Stretch" />
-                                </Grid>
+                                    <Button loc:Loc.Content="Scan a folder" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding ScanFolderCommand}" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -263,6 +258,37 @@
 
                             <Border Height="1" Background="{ThemeResource DividerBrush}" />
 
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="Destination" Style="{StaticResource CaptionTextStyle}" />
+                                <Grid ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="6" Padding="9,6">
+                                        <TextBlock Text="{Binding OutputDirectory, Converter={StaticResource Localize}}" FontSize="11" TextTrimming="CharacterEllipsis"
+                                                   ToolTipService.ToolTip="{Binding OutputDirectory, Converter={StaticResource Localize}}" />
+                                    </Border>
+                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding ChooseOutputCommand}"
+                                            AutomationProperties.AutomationId="OcrChooseOutput" />
+                                </Grid>
+                                <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                          IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="OcrHideGenerated" />
+                                <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                          IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="OcrUseInputFolder" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="If a document already exists" Style="{StaticResource CaptionTextStyle}" />
+                                <ComboBox ItemsSource="{Binding CollisionOptions}" SelectedItem="{Binding SelectedCollision, Mode=TwoWay}"
+                                          DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
+                            </StackPanel>
+
+                            <Border Height="1" Background="{ThemeResource DividerBrush}" />
+
                             <StackPanel Spacing="8">
                                 <TextBlock loc:Loc.Text="Recognition model" Style="{StaticResource CaptionTextStyle}" />
                                 <Grid ColumnSpacing="6">
@@ -279,15 +305,10 @@
                                 </Grid>
                                 <TextBlock Text="{Binding ModelStatus, Converter={StaticResource Localize}}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding ProviderStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding SelectedModel.IntendedUse, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}"
-                                           TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding SelectedModel.Notes, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}"
-                                           TextWrapping="Wrap" />
 
                                 <Grid ColumnSpacing="6">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <Button loc:Loc.Content="Download model" Style="{StaticResource SecondaryButtonStyle}"
@@ -297,9 +318,6 @@
                                     <Button Grid.Column="1" loc:Loc.Content="Cancel" Style="{StaticResource SecondaryButtonStyle}"
                                             Command="{Binding CancelModelDownloadCommand}"
                                             Visibility="{Binding SelectedModel.IsDownloading, Converter={StaticResource BoolToVisibility}}" />
-                                    <Button Grid.Column="2" loc:Loc.Content="Remove" Style="{StaticResource SecondaryButtonStyle}"
-                                            Command="{Binding RemoveModelCommand}"
-                                            Visibility="{Binding SelectedModel.CanRemove, Converter={StaticResource BoolToVisibility}}" />
                                 </Grid>
 
                                 <StackPanel Spacing="3"
@@ -349,30 +367,6 @@
                                            Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                             </StackPanel>
 
-                            <Border Height="1" Background="{ThemeResource DividerBrush}" />
-
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="Destination" Style="{StaticResource CaptionTextStyle}" />
-                                <Grid ColumnSpacing="6">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Border Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="6" Padding="9,6">
-                                        <TextBlock Text="{Binding OutputDirectory, Converter={StaticResource Localize}}" FontSize="11" TextTrimming="CharacterEllipsis"
-                                                   ToolTipService.ToolTip="{Binding OutputDirectory, Converter={StaticResource Localize}}" />
-                                    </Border>
-                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
-                                            Command="{Binding ChooseOutputCommand}"
-                                            AutomationProperties.AutomationId="OcrChooseOutput" />
-                                </Grid>
-                            </StackPanel>
-
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="If a document already exists" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding CollisionOptions}" SelectedItem="{Binding SelectedCollision, Mode=TwoWay}"
-                                          DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
-                            </StackPanel>
 
                             <StackPanel Spacing="8"
                                         Visibility="{Binding HasValidationErrors, Converter={StaticResource BoolToVisibility}}">

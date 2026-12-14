@@ -231,6 +231,7 @@
                                                 Command="{Binding ManageModelsCommand}" AutomationProperties.AutomationId="VideoUpscalerManageModels" />
                                     </Grid>
                                     <TextBlock Text="{Binding ImageModelStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding SelectedImageModelDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                     <StackPanel Spacing="4">
                                         <TextBlock loc:Loc.Text="Output scale" Style="{StaticResource CaptionTextStyle}" />
                                         <ComboBox ItemsSource="{Binding ScaleOptions}" SelectedItem="{Binding SelectedScale, Mode=TwoWay}"
@@ -277,6 +278,7 @@
                                                 AutomationProperties.AutomationId="VideoUpscalerManageInterpolationModels" />
                                     </Grid>
                                     <TextBlock Text="{Binding InterpolationModelStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding SelectedInterpolationModelDetail, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                                     <TextBlock loc:Loc.Text="Frame-rate multiplier" Style="{StaticResource CaptionTextStyle}" />
                                     <ComboBox ItemsSource="{Binding FrameRateOptions}" SelectedItem="{Binding SelectedFrameRate, Mode=TwoWay}"
                                               DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
@@ -291,20 +293,6 @@
                                 <TextBlock Text="{Binding ExpectedOutput, Converter={StaticResource Localize}}" FontSize="13" FontWeight="SemiBold" />
                                 <TextBlock loc:Loc.Text="MP4 · H.264 · original audio preserved where compatible" Style="{StaticResource CaptionTextStyle}" />
                             </StackPanel>
-
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="Video bitrate (kbps)" Style="{StaticResource CaptionTextStyle}" />
-                                <NumberBox Minimum="100" Maximum="200000" SmallChange="500" SpinButtonPlacementMode="Compact"
-                                           Value="{Binding VideoBitrateKbps, Mode=TwoWay}" />
-                            </StackPanel>
-
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="Execution provider" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding Providers}" SelectedItem="{Binding SelectedProvider, Mode=TwoWay}"
-                                          DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
-                                <TextBlock Text="{Binding ProviderStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
-                            </StackPanel>
-
                             <Border Height="1" Background="{ThemeResource DividerBrush}" />
 
                             <StackPanel Spacing="4">
@@ -326,7 +314,28 @@
                                         <FontIcon Glyph="&#xE8B7;" FontSize="13" />
                                     </Button>
                                 </Grid>
+                                <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                          IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="VideoUpscalerHideGenerated" />
+                                <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                          IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="VideoUpscalerUseInputFolder" />
                             </StackPanel>
+
+
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="Video bitrate (kbps)" Style="{StaticResource CaptionTextStyle}" />
+                                <NumberBox Minimum="100" Maximum="200000" SmallChange="500" SpinButtonPlacementMode="Compact"
+                                           Value="{Binding VideoBitrateKbps, Mode=TwoWay}" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="Execution provider" Style="{StaticResource CaptionTextStyle}" />
+                                <ComboBox ItemsSource="{Binding Providers}" SelectedItem="{Binding SelectedProvider, Mode=TwoWay}"
+                                          DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
+                                <TextBlock Text="{Binding ProviderStatus, Converter={StaticResource Localize}}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+
 
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>

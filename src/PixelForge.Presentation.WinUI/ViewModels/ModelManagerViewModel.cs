@@ -30,6 +30,7 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
     private readonly DispatcherQueue _dispatcher;
     private SystemDiagnostics? _hardware;
     private bool _disposed;
+    private int _busyOperationCount;
 
     public ModelManagerViewModel(IModelManager models, IOcrModelManager ocrModels, ICapabilityRegistry registry,
         IDiagnosticsService diagnostics, IDownloadActivityService downloads, IModelPanelService panel,
@@ -64,6 +65,33 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
         new(ModelPanelFilter.FrameInterpolation, "Frame interpolation"),
         new(ModelPanelFilter.Ocr, "OCR / document recognition")
     ];
+
+    internal bool HasUiThreadAccess => _dispatcher.HasThreadAccess;
+
+    internal void EnqueueOnUiThread(Action action) => _dispatcher.TryEnqueue(() => action());
+
+    private void BeginBusyOperation(string status)
+    {
+        Interlocked.Increment(ref _busyOperationCount);
+        IsBusy = true;
+        BusyStatus = status;
+    }
+
+    private void EndBusyOperation()
+    {
+        if (Interlocked.Decrement(ref _busyOperationCount) <= 0)
+        {
+            _busyOperationCount = 0;
+            IsBusy = false;
+            BusyStatus = "";
+        }
+        else
+        {
+            // Another operation is still running: keep IsBusy set and
+            // leave BusyStatus to that operation's own updates.
+            IsBusy = true;
+        }
+    }
 
     public void RefreshLocalization()
     {
@@ -102,7 +130,10 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
     {
         var previousRegular = Models.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
         var previousOcr = OcrModels.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
-        Models.Clear();
+        // Build the desired lists reusing surviving wrappers by Id, then
+        // sync in place (no Clear/recreate) so selection and scroll
+        // survive refreshes.
+        var desiredModels = new List<ModelItemViewModel>();
         foreach (var descriptor in _models.AvailableModels.OrderBy(m => m.SortOrder))
         {
             var installed = _models.GetInstalled(descriptor.Id);
@@ -110,7 +141,7 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
             {
                 existing.SetInstalled(installed);
                 existing.SetCompatibility(Evaluate(descriptor, installed is { IsValid: true }));
-                Models.Add(existing);
+                desiredModels.Add(existing);
             }
             else
             {
@@ -118,11 +149,13 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
                 item.SetCompatibility(Evaluate(descriptor, installed is { IsValid: true }));
                 if (installed is null && !item.IsDownloading && _models.HasPartialDownload(descriptor.Id))
                     item.SetPaused(true);
-                Models.Add(item);
+                desiredModels.Add(item);
             }
         }
 
-        OcrModels.Clear();
+        SyncInPlace(Models, desiredModels);
+
+        var desiredOcrModels = new List<OcrModelManagerItemViewModel>();
         foreach (var descriptor in _ocrModels.AvailableModels.OrderBy(m => m.SortOrder))
         {
             var installed = _ocrModels.GetInstalled(descriptor.Id);
@@ -130,7 +163,7 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
             {
                 existing.SetInstalled(installed);
                 existing.SetCompatibility(EvaluateOcr(descriptor, installed is { IsValid: true }));
-                OcrModels.Add(existing);
+                desiredOcrModels.Add(existing);
             }
             else
             {
@@ -138,9 +171,11 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
                 item.SetCompatibility(EvaluateOcr(descriptor, installed is { IsValid: true }));
                 if (installed is null && !item.IsDownloading && _ocrModels.HasPartialDownload(descriptor.Id))
                     item.SetPaused(true);
-                OcrModels.Add(item);
+                desiredOcrModels.Add(item);
             }
         }
+
+        SyncInPlace(OcrModels, desiredOcrModels);
 
         ModelDirectory = _models.ModelDirectory;
         ApplyFilter();
@@ -216,7 +251,30 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
             ModelPanelFilter.Ocr => OcrModels,
             _ => Models.Cast<object>().Concat(OcrModels)
         };
-        VisibleModels = new ObservableCollection<object>(visible);
+        // Sync in place instead of replacing the collection, so selection
+        // and scroll survive filter/refresh changes.
+        SyncInPlace(VisibleModels, visible.ToList());
+    }
+
+    // Diffs target against desired by instance identity (the wrappers do
+    // not override Equals), preserving surviving instances and their order.
+    private static void SyncInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
+        where T : class
+    {
+        for (var i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desired.Contains(target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (var i = 0; i < desired.Count; i++)
+        {
+            var index = target.IndexOf(desired[i]);
+            if (index < 0)
+                target.Insert(i, desired[i]);
+            else if (index != i)
+                target.Move(index, i);
+        }
     }
 
     partial void OnSelectedFilterChanged(ModelFilterOption value) => ApplyFilter();
@@ -270,20 +328,30 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
     [RelayCommand]
     private void RefreshModels() => Refresh();
 
+
     public async Task DownloadAsync(ModelItemViewModel item)
     {
+        if (item.IsBusy) return;
         if (!await _dialogs.ConfirmAsync($"Download {item.Name}?",
                 $"The model is {item.SizeText}. The download is verified by SHA-256 before installation, then all inference runs locally.",
                 "Download model", "Cancel")) return;
         await RunModelOperationAsync(item, "Downloading", async token =>
         {
-            var progress = new Progress<ModelDownloadProgress>(p =>
+            void OnProgress(ModelDownloadProgress p)
             {
+                if (!_dispatcher.HasThreadAccess)
+                {
+                    _dispatcher.TryEnqueue(() => OnProgress(p));
+                    return;
+                }
+
                 item.SetProgress(p.Fraction, LocalizationService.T(p.Stage));
                 UpdateDownloadFor(item, LocalizationService.T(p.Stage), p.Fraction);
                 BusyStatus = LocalizationService.F("{0} · {1} · {2}", item.Name,
                     LocalizationService.T(p.Stage), p.Fraction.ToString("P0", LocalizationService.CurrentCulture));
-            });
+            }
+
+            var progress = new Progress<ModelDownloadProgress>(OnProgress);
             var result = await _models.DownloadAsync(item.Id, progress, token);
             if (result.Success)
             {
@@ -311,16 +379,32 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
 
     public async Task ResumeAsync(ModelItemViewModel item)
     {
+        // Download-activity callbacks can arrive off the UI thread;
+        // marshal before touching item or busy state.
+        if (!_dispatcher.HasThreadAccess)
+        {
+            _dispatcher.TryEnqueue(() => _ = ResumeAsync(item));
+            return;
+        }
+
         if (!item.IsPaused) return;
         await RunModelOperationAsync(item, "Resuming", async token =>
         {
-            var progress = new Progress<ModelDownloadProgress>(p =>
+            void OnProgress(ModelDownloadProgress p)
             {
+                if (!_dispatcher.HasThreadAccess)
+                {
+                    _dispatcher.TryEnqueue(() => OnProgress(p));
+                    return;
+                }
+
                 item.SetProgress(p.Fraction, LocalizationService.T(p.Stage));
                 UpdateDownloadFor(item, LocalizationService.T(p.Stage), p.Fraction);
                 BusyStatus = LocalizationService.F("{0} · {1} · {2}", item.Name,
                     LocalizationService.T(p.Stage), p.Fraction.ToString("P0", LocalizationService.CurrentCulture));
-            });
+            }
+
+            var progress = new Progress<ModelDownloadProgress>(OnProgress);
             var result = await _models.DownloadAsync(item.Id, progress, token);
             if (result.Success)
             {
@@ -386,35 +470,57 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
 
     public async Task RemoveAsync(ModelItemViewModel item)
     {
+        // OP-09: Remove shares the per-item gate with every other command,
+        // so it can no longer delete files underneath a validate/download
+        // running on the same item.
+        if (item.IsBusy) return;
         if (!await _dialogs.ConfirmAsync($"Remove {item.Name}?",
                 "The model file will be deleted from disk. You can download it again later. No conversions are affected.",
                 "Remove model", "Cancel", destructive: true)) return;
-        var removed = await _models.RemoveAsync(item.Id);
-        if (removed)
+        if (!item.TryAcquireOperation()) return;
+        try
         {
-            item.SetInstalled(null);
-            _notifications.Notify("Model removed", item.Name, NotificationSeverity.Info);
+            var removed = await _models.RemoveAsync(item.Id);
+            if (removed)
+            {
+                item.SetInstalled(null);
+                _notifications.Notify("Model removed", item.Name, NotificationSeverity.Info);
+            }
+            else
+            {
+                await _dialogs.ShowErrorAsync("Could not remove the model", "The model file may be in use by another process.");
+            }
         }
-        else
+        finally
         {
-            await _dialogs.ShowErrorAsync("Could not remove the model", "The model file may be in use by another process.");
+            item.ReleaseOperation();
         }
     }
 
+
     public async Task DownloadOcrAsync(OcrModelManagerItemViewModel item)
     {
+        if (item.IsBusy) return;
         if (!await _dialogs.ConfirmAsync($"Download {item.Name}?",
                 $"The OCR model is {item.SizeText} (detector and recognizer). Files are SHA-256 verified before installation, then inference runs locally.",
                 "Download model", "Cancel")) return;
         await RunOcrOperationAsync(item, "Downloading", async token =>
         {
-            var progress = new Progress<OcrModelDownloadProgress>(p =>
+            void OnProgress(OcrModelDownloadProgress p)
             {
+                if (!_dispatcher.HasThreadAccess)
+                {
+                    _dispatcher.TryEnqueue(() => OnProgress(p));
+                    return;
+                }
+
                 item.SetProgress(p.Fraction, LocalizationService.T(p.Stage));
                 UpdateDownloadFor(item, LocalizationService.T(p.Stage), p.Fraction);
                 BusyStatus = LocalizationService.F("{0} · {1} · {2}", item.Name,
                     LocalizationService.T(p.Stage), p.Fraction.ToString("P0", LocalizationService.CurrentCulture));
-            });
+            }
+
+            var progress = new Progress<OcrModelDownloadProgress>(OnProgress);
             var result = await _ocrModels.DownloadAsync(item.Id, progress, token);
             if (result.Success)
             {
@@ -442,16 +548,32 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
 
     public async Task ResumeOcrAsync(OcrModelManagerItemViewModel item)
     {
+        // Download-activity callbacks can arrive off the UI thread;
+        // marshal before touching item or busy state.
+        if (!_dispatcher.HasThreadAccess)
+        {
+            _dispatcher.TryEnqueue(() => _ = ResumeOcrAsync(item));
+            return;
+        }
+
         if (!item.IsPaused) return;
         await RunOcrOperationAsync(item, "Resuming", async token =>
         {
-            var progress = new Progress<OcrModelDownloadProgress>(p =>
+            void OnProgress(OcrModelDownloadProgress p)
             {
+                if (!_dispatcher.HasThreadAccess)
+                {
+                    _dispatcher.TryEnqueue(() => OnProgress(p));
+                    return;
+                }
+
                 item.SetProgress(p.Fraction, LocalizationService.T(p.Stage));
                 UpdateDownloadFor(item, LocalizationService.T(p.Stage), p.Fraction);
                 BusyStatus = LocalizationService.F("{0} · {1} · {2}", item.Name,
                     LocalizationService.T(p.Stage), p.Fraction.ToString("P0", LocalizationService.CurrentCulture));
-            });
+            }
+
+            var progress = new Progress<OcrModelDownloadProgress>(OnProgress);
             var result = await _ocrModels.DownloadAsync(item.Id, progress, token);
             if (result.Success)
             {
@@ -497,19 +619,29 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
 
     public async Task RemoveOcrAsync(OcrModelManagerItemViewModel item)
     {
+        // OP-09: shared per-item gate (see RemoveAsync).
+        if (item.IsBusy) return;
         if (!await _dialogs.ConfirmAsync($"Remove {item.Name}?",
                 "The OCR model files will be deleted from disk. You can download them again later.",
                 "Remove model", "Cancel", destructive: true)) return;
-        var removed = await _ocrModels.RemoveAsync(item.Id);
-        if (removed)
+        if (!item.TryAcquireOperation()) return;
+        try
         {
-            item.SetInstalled(null);
-            _notifications.Notify("OCR model removed", item.Name, NotificationSeverity.Info);
-            Refresh();
+            var removed = await _ocrModels.RemoveAsync(item.Id);
+            if (removed)
+            {
+                item.SetInstalled(null);
+                _notifications.Notify("OCR model removed", item.Name, NotificationSeverity.Info);
+                Refresh();
+            }
+            else
+            {
+                await _dialogs.ShowErrorAsync("Could not remove the OCR model", "The model files may be in use by another process.");
+            }
         }
-        else
+        finally
         {
-            await _dialogs.ShowErrorAsync("Could not remove the OCR model", "The model files may be in use by another process.");
+            item.ReleaseOperation();
         }
     }
 
@@ -587,12 +719,13 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
     private async Task RunOcrOperationAsync(OcrModelManagerItemViewModel item, string operation,
         Func<CancellationToken, Task> action)
     {
-        if (item.IsCancelling) return;
+        // OP-09: one operation per item across ALL commands. TryBegin
+        // refuses instead of clobbering the live operation's CTS.
+        if (item.IsBusy) return;
         using var cts = new CancellationTokenSource();
-        item.BeginOperation(operation, cts);
+        if (!item.TryBeginOperation(operation, cts)) return;
         RegisterDownloadFor(item, operation);
-        IsBusy = true;
-        BusyStatus = LocalizationService.F("{0} · {1}", LocalizationService.T(operation), item.Name);
+        BeginBusyOperation(LocalizationService.F("{0} · {1}", LocalizationService.T(operation), item.Name));
         try
         {
             await action(cts.Token);
@@ -617,22 +750,22 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            item.EndOperation();
+            item.EndOperation(cts);
             FinishDownloadFor(item);
-            IsBusy = false;
-            BusyStatus = "";
+            EndBusyOperation();
             Refresh();
         }
     }
 
     private async Task RunModelOperationAsync(ModelItemViewModel item, string operation, Func<CancellationToken, Task> action)
     {
-        if (item.IsCancelling) return;
+        // OP-09: one operation per item across ALL commands. TryBegin
+        // refuses instead of clobbering the live operation's CTS.
+        if (item.IsBusy) return;
         using var cts = new CancellationTokenSource();
-        item.BeginOperation(operation, cts);
+        if (!item.TryBeginOperation(operation, cts)) return;
         RegisterDownloadFor(item, operation);
-        IsBusy = true;
-        BusyStatus = LocalizationService.F("{0} · {1}", LocalizationService.T(operation), item.Name);
+        BeginBusyOperation(LocalizationService.F("{0} · {1}", LocalizationService.T(operation), item.Name));
         try
         {
             await action(cts.Token);
@@ -657,10 +790,9 @@ public sealed partial class ModelManagerViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            item.EndOperation();
+            item.EndOperation(cts);
             FinishDownloadFor(item);
-            IsBusy = false;
-            BusyStatus = "";
+            EndBusyOperation();
             Refresh();
         }
     }
@@ -702,6 +834,9 @@ public sealed partial class ModelItemViewModel : ObservableObject
 {
     private readonly ModelManagerViewModel _owner;
     private CancellationTokenSource? _cts;
+    // OP-09: per-item operation gate shared by every command on this item.
+    private int _operationGate;
+    private bool _isDownloadOperation;
 
     public ModelItemViewModel(ModelDescriptor descriptor, InstalledModel? installed, ModelManagerViewModel owner)
     {
@@ -744,14 +879,15 @@ public sealed partial class ModelItemViewModel : ObservableObject
     public bool IsInstalled => Installed is { IsValid: true };
     public bool CanDownload => !IsInstalled && !IsDownloading && !IsPaused && Descriptor.IsDownloadable;
     public bool CanInstallFromFile => CanDownload && Descriptor.Backend == ModelBackendKind.OnnxRuntime;
-    public bool CanRemove => IsInstalled;
-    public bool CanValidate => IsInstalled;
+    public bool CanRemove => IsInstalled && !IsBusy;
+    public bool CanValidate => IsInstalled && !IsBusy;
+    public bool IsBusy => System.Threading.Volatile.Read(ref _operationGate) != 0;
     public string LicenseDetail => "Model weights follow the upstream licence shown above.";
     public bool HasError => !string.IsNullOrWhiteSpace(Error);
     public bool IsDownloading => _cts is not null;
     public bool IsCancelling => _cts?.IsCancellationRequested == true;
     public bool IsPaused { get; private set; }
-    public bool CanPause => IsDownloading && !IsPaused;
+    public bool CanPause => IsDownloading && _isDownloadOperation && !IsPaused;
     public bool CanResume => IsPaused;
     public bool CanCancelDownload => IsDownloading || IsPaused;
     public ModelManagerViewModel.ModelCompatibility? Compatibility { get; private set; }
@@ -776,9 +912,35 @@ public sealed partial class ModelItemViewModel : ObservableObject
     [ObservableProperty] private string _progressText = "";
     [ObservableProperty] private bool _showProgress;
 
-    public void BeginOperation(string stage, CancellationTokenSource cts)
+    public bool TryAcquireOperation()
     {
+        if (System.Threading.Interlocked.CompareExchange(ref _operationGate, 1, 0) != 0) return false;
+        NotifyOperationGateState();
+        return true;
+    }
+
+    public void ReleaseOperation()
+    {
+        System.Threading.Volatile.Write(ref _operationGate, 0);
+        NotifyOperationGateState();
+    }
+
+    private void NotifyOperationGateState()
+    {
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(CanRemove));
+        OnPropertyChanged(nameof(CanValidate));
+        OnPropertyChanged(nameof(CanDownload));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    public bool TryBeginOperation(string stage, CancellationTokenSource cts)
+    {
+        // OP-09: never clobber a live operation. The gate is shared by
+        // every command on this item; a second starter is refused.
+        if (!TryAcquireOperation()) return false;
         _cts = cts;
+        _isDownloadOperation = stage is "Downloading" or "Resuming";
         IsPaused = false;
         ShowProgress = true;
         Progress = 0;
@@ -789,6 +951,9 @@ public sealed partial class ModelItemViewModel : ObservableObject
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(CanDownload));
         OnPropertyChanged(nameof(CanInstallFromFile));
+        OnPropertyChanged(nameof(CanPause));
+        OnPropertyChanged(nameof(CanCancelDownload));
+        return true;
     }
 
     public void SetProgress(double fraction, string stage)
@@ -798,10 +963,16 @@ public sealed partial class ModelItemViewModel : ObservableObject
                 fraction.ToString("P0", LocalizationService.CurrentCulture));
     }
 
-    public void EndOperation()
+    public void EndOperation(CancellationTokenSource expected)
     {
-        _cts?.Dispose();
+        // OP-09 generation guard: only the operation that owns the live
+        // CTS may end it. A stale finisher must not dispose/null the
+        // current operation token source. Disposal stays with the
+        // caller-owned using-var CTS in the Run wrapper.
+        if (!ReferenceEquals(_cts, expected)) return;
         _cts = null;
+        _isDownloadOperation = false;
+        System.Threading.Volatile.Write(ref _operationGate, 0);
         ShowProgress = false;
         OnPropertyChanged(nameof(IsPaused));
         OnPropertyChanged(nameof(CanPause));
@@ -811,11 +982,22 @@ public sealed partial class ModelItemViewModel : ObservableObject
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(CanDownload));
         OnPropertyChanged(nameof(CanInstallFromFile));
+        OnPropertyChanged(nameof(CanRemove));
+        OnPropertyChanged(nameof(CanValidate));
+        OnPropertyChanged(nameof(IsBusy));
     }
 
     public void RequestPause()
     {
-        if (_cts is null) return;
+        if (!_owner.HasUiThreadAccess)
+        {
+            _owner.EnqueueOnUiThread(RequestPause);
+            return;
+        }
+
+        // OP-09: pause only applies to download operations; pausing a
+        // validation/install would cancel it and discard partials.
+        if (_cts is null || !_isDownloadOperation) return;
         IsPaused = true;
         NotifyPausedState();
         _cts.Cancel();
@@ -823,6 +1005,12 @@ public sealed partial class ModelItemViewModel : ObservableObject
 
     public void RequestCancel()
     {
+        if (!_owner.HasUiThreadAccess)
+        {
+            _owner.EnqueueOnUiThread(RequestCancel);
+            return;
+        }
+
         IsPaused = false;
         NotifyPausedState();
         _cts?.Cancel();
@@ -899,6 +1087,9 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
 {
     private readonly ModelManagerViewModel _owner;
     private CancellationTokenSource? _cts;
+    // OP-09: per-item operation gate shared by every command on this item.
+    private int _operationGate;
+    private bool _isDownloadOperation;
 
     public OcrModelManagerItemViewModel(OcrModelDescriptor descriptor, InstalledOcrModel? installed,
         ModelManagerViewModel owner)
@@ -934,8 +1125,9 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
     public bool IsInstalled => Installed is { IsValid: true };
     public bool CanDownload => !IsInstalled && !IsDownloading && !IsPaused;
     public bool CanInstallFromFile => false;
-    public bool CanRemove => IsInstalled;
-    public bool CanValidate => IsInstalled;
+    public bool CanRemove => IsInstalled && !IsBusy;
+    public bool CanValidate => IsInstalled && !IsBusy;
+    public bool IsBusy => System.Threading.Volatile.Read(ref _operationGate) != 0;
     public string LicenseDetail => Descriptor.Backend == OcrBackendKind.LlamaCpp
         ? $"GGUF OCR model and vision projector. License: {Descriptor.LicenseName}. The llama.cpp runtime is MIT-licensed."
         : "Detector and recognizer weights are Apache-2.0. OCR dictionaries are bundled with PixelForge.";
@@ -943,7 +1135,7 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
     public bool IsDownloading => _cts is not null;
     public bool IsCancelling => _cts?.IsCancellationRequested == true;
     public bool IsPaused { get; private set; }
-    public bool CanPause => IsDownloading && !IsPaused;
+    public bool CanPause => IsDownloading && _isDownloadOperation && !IsPaused;
     public bool CanResume => IsPaused;
     public bool CanCancelDownload => IsDownloading || IsPaused;
     public ModelManagerViewModel.ModelCompatibility? Compatibility { get; private set; }
@@ -968,9 +1160,35 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
     [ObservableProperty] private string _progressText = "";
     [ObservableProperty] private bool _showProgress;
 
-    public void BeginOperation(string stage, CancellationTokenSource cts)
+    public bool TryAcquireOperation()
     {
+        if (System.Threading.Interlocked.CompareExchange(ref _operationGate, 1, 0) != 0) return false;
+        NotifyOperationGateState();
+        return true;
+    }
+
+    public void ReleaseOperation()
+    {
+        System.Threading.Volatile.Write(ref _operationGate, 0);
+        NotifyOperationGateState();
+    }
+
+    private void NotifyOperationGateState()
+    {
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(CanRemove));
+        OnPropertyChanged(nameof(CanValidate));
+        OnPropertyChanged(nameof(CanDownload));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    public bool TryBeginOperation(string stage, CancellationTokenSource cts)
+    {
+        // OP-09: never clobber a live operation. The gate is shared by
+        // every command on this item; a second starter is refused.
+        if (!TryAcquireOperation()) return false;
         _cts = cts;
+        _isDownloadOperation = stage is "Downloading" or "Resuming";
         IsPaused = false;
         ShowProgress = true;
         Progress = 0;
@@ -978,6 +1196,7 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
         Error = "";
         ErrorDetails = "";
         NotifyState();
+        return true;
     }
 
     public void SetProgress(double fraction, string stage)
@@ -987,10 +1206,14 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
                 fraction.ToString("P0", LocalizationService.CurrentCulture));
     }
 
-    public void EndOperation()
+    public void EndOperation(CancellationTokenSource expected)
     {
-        _cts?.Dispose();
+        // OP-09 generation guard (see ModelItemViewModel.EndOperation):
+        // only the owning operation may clear/end the live CTS slot.
+        if (!ReferenceEquals(_cts, expected)) return;
         _cts = null;
+        _isDownloadOperation = false;
+        System.Threading.Volatile.Write(ref _operationGate, 0);
         ShowProgress = false;
         OnPropertyChanged(nameof(IsPaused));
         OnPropertyChanged(nameof(CanPause));
@@ -1001,7 +1224,14 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
 
     public void RequestPause()
     {
-        if (_cts is null) return;
+        if (!_owner.HasUiThreadAccess)
+        {
+            _owner.EnqueueOnUiThread(RequestPause);
+            return;
+        }
+
+        // OP-09: pause only applies to download operations.
+        if (_cts is null || !_isDownloadOperation) return;
         IsPaused = true;
         NotifyPausedState();
         _cts.Cancel();
@@ -1009,6 +1239,12 @@ public sealed partial class OcrModelManagerItemViewModel : ObservableObject
 
     public void RequestCancel()
     {
+        if (!_owner.HasUiThreadAccess)
+        {
+            _owner.EnqueueOnUiThread(RequestCancel);
+            return;
+        }
+
         IsPaused = false;
         NotifyPausedState();
         _cts?.Cancel();

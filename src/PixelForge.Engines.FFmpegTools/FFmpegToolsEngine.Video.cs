@@ -12,6 +12,28 @@ namespace PixelForge.Engines.FFmpegTools;
 
 public sealed partial class FFmpegToolsEngine
 {
+    // FF-26: video merge input ceiling (see audio merge rationale).
+    private const int MaxVideoMergeInputs = 50;
+
+    // FF-19: canonical lowercase ids once at engine entry.
+    internal static void NormalizeVideoSettings(OperationSettings settings)
+    {
+        static string Lower(string? value) => (value ?? "").Trim().ToLowerInvariant();
+        if (settings is VideoToolSettings video)
+        {
+            video.ContainerFormatId = Lower(video.ContainerFormatId);
+            video.VideoCodecId = Lower(video.VideoCodecId);
+            video.VideoEncoderId = Lower(video.VideoEncoderId);
+            video.AudioCodecId = Lower(video.AudioCodecId);
+            video.AudioEncoderId = Lower(video.AudioEncoderId);
+            video.ExtractAudioFormatId = Lower(video.ExtractAudioFormatId);
+            video.ExtractAudioCodecId = Lower(video.ExtractAudioCodecId);
+            video.ExtractAudioEncoderId = Lower(video.ExtractAudioEncoderId);
+            video.ThumbnailFormatId = Lower(video.ThumbnailFormatId);
+            video.SubtitleFormatId = Lower(video.SubtitleFormatId);
+        }
+    }
+
     private ValidationResult ValidateVideoTool(VideoToolSettings settings, ProcessingRequest request,
         FFmpegCapabilities capabilities)
     {
@@ -63,6 +85,9 @@ public sealed partial class FFmpegToolsEngine
             var paths = MergePaths(request.InputPath, settings.MergeInputPaths);
             if (paths.Count < 2)
                 issues.Add(ValidationIssue.Error("video.merge.count", "Add at least two compatible videos to merge."));
+            if (paths.Count > MaxVideoMergeInputs)
+                issues.Add(ValidationIssue.Error("video.merge.count",
+                    $"At most {MaxVideoMergeInputs} videos can be merged at once ({paths.Count} were given).", "MergeInputPaths"));
             var missing = paths.Where(p => !File.Exists(p)).ToList();
             if (missing.Count > 0)
                 issues.Add(ValidationIssue.Error("video.merge.missing",
@@ -114,6 +139,18 @@ public sealed partial class FFmpegToolsEngine
                 issues.Add(ValidationIssue.Error("video.resize.fps", "Frame rate must be between 0 and 240."));
         }
 
+        // FF-08/FF-18: explicit QualityValue/VideoBitrateKbps overrides are
+        // range-checked here (defaults 23 / 8000 kbps are always in range).
+        if (settings.Tool is not (VideoToolOperation.Thumbnail or VideoToolOperation.ExtractAudio))
+        {
+            if (!double.IsFinite(settings.QualityValue) || settings.QualityValue is < 0 or > 63)
+                issues.Add(ValidationIssue.Error("video.tools.quality", "Quality must be between 0 and 63.", "QualityValue"));
+            if (settings.VideoBitrateKbps != 8000 && settings.VideoBitrateKbps is < 100 or > 200_000)
+                issues.Add(ValidationIssue.Error("video.tools.bitrate", "Video bitrate must be between 100 and 200,000 kbps.", "VideoBitrateKbps"));
+            if (settings.AudioBitrateKbps is < 8 or > 1536)
+                issues.Add(ValidationIssue.Warning("video.tools.audiobitrate", "Audio bitrate will be clamped to the supported 8-1536 kbps range.", "AudioBitrateKbps"));
+        }
+
         if (settings.Tool is not (VideoToolOperation.Thumbnail or VideoToolOperation.ExtractAudio))
         {
             var container = settings.Tool == VideoToolOperation.Gif ? "gif" : settings.ContainerFormatId;
@@ -124,14 +161,29 @@ public sealed partial class FFmpegToolsEngine
                 issues.Add(ValidationIssue.Error("video.tools.container", "The selected video container is not available."));
         }
 
-        var needsVideoEncoder = settings.Tool is VideoToolOperation.Compress or VideoToolOperation.Stabilize or
+        // B4: Subtitles Embed/Drop re-encode through ExecuteWithVideoEncoderAsync
+        // in ProcessSubtitleAsync (Extract/Convert return early above and
+        // need no video encoder), so they require one here. EditMetadata
+        // requires one only when a video encode is statically required:
+        // a different container, no source video codec, or a codec that
+        // cannot be stream-copied into the container. When the video can
+        // be copied, metadata editing first tries a remux and needs no
+        // encoder unless that remux fails at runtime.
+        var needsVideoEncoder = (settings.Tool is VideoToolOperation.Compress or VideoToolOperation.Stabilize or
             VideoToolOperation.HdrToSdr or VideoToolOperation.ResizeFrameRate or
-            VideoToolOperation.Merge or VideoToolOperation.ReplaceAudio ||
-            (settings.Tool == VideoToolOperation.Trim && settings.FrameAccurateTrim);
+            VideoToolOperation.Merge or VideoToolOperation.ReplaceAudio) ||
+            (settings.Tool == VideoToolOperation.Trim && settings.FrameAccurateTrim) ||
+            // FF-10: Embed/Drop stream-copy the video when the container and
+            // codec allow it (see ProcessSubtitleAsync); an encoder is
+            // required only when that copy path is unavailable.
+            (settings.Tool == VideoToolOperation.Subtitles &&
+                settings.SubtitleMode is SubtitleToolMode.Embed or SubtitleToolMode.Drop &&
+                !CanStreamCopyForSubtitles(settings, info)) ||
+            (settings.Tool == VideoToolOperation.EditMetadata && VideoMetadataRequiresEncode(settings, info));
         if (needsVideoEncoder)
         {
             var container = settings.ContainerFormatId;
-            var requestedCodec = string.IsNullOrWhiteSpace(settings.VideoCodecId) || settings.VideoCodecId == FormatIds.Copy
+            var requestedCodec = string.IsNullOrWhiteSpace(settings.VideoCodecId) || string.Equals(settings.VideoCodecId, FormatIds.Copy, StringComparison.OrdinalIgnoreCase)
                 ? DefaultVideoCodec(container)
                 : settings.VideoCodecId;
             var codec = capabilities.Capability.VideoCodecs.FirstOrDefault(c =>
@@ -148,9 +200,60 @@ public sealed partial class FFmpegToolsEngine
         return new ValidationResult { Issues = issues };
     }
 
+    // FF-10: subtitle-only changes (Embed/Drop) can stream-copy audio/video
+    // when the container is unchanged, the requested video codec already
+    // matches the source (or is copy/default-equal), and the source codec
+    // is copyable into that container. Anything else re-encodes.
+    private static bool CanStreamCopyForSubtitles(VideoToolSettings settings, MediaInfo? info)
+    {
+        if (info?.VideoCodec is null) return false;
+        var container = (settings.ContainerFormatId ?? "").Trim().ToLowerInvariant();
+        if (!string.Equals(info.FormatId, container, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!CompatibilityMatrix.CanCopyVideo(container, info.VideoCodec)) return false;
+        return string.IsNullOrWhiteSpace(settings.VideoCodecId) ||
+               string.Equals(settings.VideoCodecId, FormatIds.Copy, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(settings.VideoCodecId, info.VideoCodec, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool VideoMetadataRequiresEncode(VideoToolSettings settings, MediaInfo info)
+    {
+        var sameContainer = string.Equals(info.FormatId, settings.ContainerFormatId,
+            StringComparison.OrdinalIgnoreCase);
+        return !sameContainer || info.VideoCodec is null ||
+               !CompatibilityMatrix.CanCopyVideo(settings.ContainerFormatId, info.VideoCodec);
+    }
+
     private async Task<ProcessingResult> ProcessVideoToolAsync(ProcessingRequest request, VideoToolSettings settings,
         IProgress<ProcessingProgress> progress, CancellationToken cancellationToken)
     {
+        // FF-26: repeat CanWrite on the process path (direct calls bypass
+        // queue validation). Thumbnail uses the static catalog (image
+        // formats are validated there); other tools check the runtime
+        // capability formats.
+        var writeCheckCapabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
+        var (writeFormatId, writeCategory) = settings.Tool switch
+        {
+            VideoToolOperation.Thumbnail => (settings.ThumbnailFormatId, MediaCategory.Image),
+            VideoToolOperation.ExtractAudio => (settings.ExtractAudioFormatId, MediaCategory.Audio),
+            VideoToolOperation.Gif => ("gif", MediaCategory.Video),
+            _ => (settings.ContainerFormatId, MediaCategory.Video)
+        };
+        var writeFormat = writeCheckCapabilities.Capability.Formats.FirstOrDefault(f =>
+            f.Category == writeCategory &&
+            string.Equals(f.Id, writeFormatId, StringComparison.OrdinalIgnoreCase));
+        if (settings.Tool == VideoToolOperation.Thumbnail)
+        {
+            // FormatDefinition carries no CanWrite flag (runtime writability
+            // lives on capability MediaFormats, which may not list every
+            // image2 variant); repeat the catalog category/existence check
+            // that validation performs.
+            var catalogFormat = FormatCatalog.FindById(writeFormatId);
+            if (catalogFormat is null || catalogFormat.Category != MediaCategory.Image)
+                return ProcessingResult.Fail("The selected thumbnail format is not available for writing.");
+        }
+        else if (writeFormat is null || !writeFormat.CanWrite)
+            return ProcessingResult.Fail("The selected output format is not available for writing.");
+
         return settings.Tool switch
         {
             VideoToolOperation.Compress => await ProcessVideoCompressAsync(request, settings, progress, cancellationToken),
@@ -174,9 +277,27 @@ public sealed partial class FFmpegToolsEngine
     {
         var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
         var plan = ResolveVideoPlan(settings, capabilities, out var planWarnings);
+        // FF-03: never map bitmap subtitles into a text encoder.
+        if (settings.SubtitleMode != SubtitleToolMode.Drop &&
+            CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId))
+        {
+            var plannedSubtitleCodec = settings.SubtitleMode == SubtitleToolMode.Embed
+                ? ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId, request.InputInfo, out _)
+                : ResolveSubtitleCodec(settings.ContainerFormatId) ?? "copy";
+            if (!string.Equals(plannedSubtitleCodec, "copy", StringComparison.OrdinalIgnoreCase) &&
+                request.InputInfo?.Streams.Any(s => s.Type == "subtitle" && IsBitmapSubtitle(s.Codec)) == true)
+            {
+                return ProcessingResult.Fail("Bitmap subtitle tracks (PGS/DVD/DVB) cannot be converted to text subtitles in this container. Use Subtitles Embed with a Matroska (.mkv) copy or extract the subtitles instead.");
+            }
+        }
+
         var attempts = GetEncoderAttempts(plan, settings.PreferHardware, capabilities);
         var duration = await GetDurationAsync(request, cancellationToken);
         var warnings = new List<string>(planWarnings);
+        var subtitleWarning = GetSubtitleTranscodeWarning(settings, settings.ContainerFormatId, request.InputInfo);
+        if (subtitleWarning is not null) warnings.Add(subtitleWarning);
+        var compressDropWarning = GetSubtitleDropWarning(settings, settings.ContainerFormatId, request.InputInfo);
+        if (compressDropWarning is not null) warnings.Add(compressDropWarning);
         var container = settings.ContainerFormatId;
         var audioPlan = ResolveVideoAudioPlan(settings, container, capabilities, request.InputInfo);
         var targetBitrate = 0;
@@ -209,14 +330,15 @@ public sealed partial class FFmpegToolsEngine
                 if (twoPass)
                 {
                     var first = BuildCompressArgs(request, settings, plan with { EncoderId = encoder },
-                        filter, audioPlan, useBitrate, bitrate, pass: 1, passLog, isFirstPass: true, outputPath: "-");
+                        filter, audioPlan, useBitrate, bitrate, pass: 1, passLog, isFirstPass: true, outputPath: "-", warnings: warnings);
                     progress.Report(ProcessingProgress.Indeterminate("Two-pass compression · analysis pass…"));
                     var firstResult = await RunVideoCommandAsync(first, 0, progress, null,
                         TimeSpan.FromHours(24), cancellationToken);
                     if (firstResult.WasCancelled) throw new OperationCanceledException(cancellationToken);
                     if (!firstResult.Succeeded)
                     {
-                        if (IsHardwareEncoder(encoder, capabilities))
+                        if (IsHardwareEncoder(encoder, capabilities) &&
+                            IsEncoderAttributableFailure(firstResult.StandardError, encoder))
                         {
                             warnings.Add($"{encoder} could not complete the analysis pass; falling back to a software encoder.");
                             continue;
@@ -229,7 +351,7 @@ public sealed partial class FFmpegToolsEngine
 
                 var args = BuildCompressArgs(request, settings, plan with { EncoderId = encoder },
                     filter, audioPlan, useBitrate, bitrate, twoPass ? 2 : 0, passLog, isFirstPass: false,
-                    outputPath: request.TempOutputPath);
+                    outputPath: request.TempOutputPath, warnings: warnings);
                 var started = Stopwatch.StartNew();
                 var result = await RunVideoCommandAsync(args, duration, progress, null,
                     TimeSpan.FromHours(24), cancellationToken);
@@ -237,13 +359,14 @@ public sealed partial class FFmpegToolsEngine
                 if (result.WasCancelled) throw new OperationCanceledException(cancellationToken);
                 if (result.TimedOut)
                 {
-                    if (IsHardwareEncoder(encoder, capabilities)) { warnings.Add($"{encoder} timed out; retrying on the CPU."); continue; }
+                    if (IsHardwareEncoder(encoder, capabilities) && IsEncoderAttributableFailure(result.StandardError, encoder)) { warnings.Add($"{encoder} timed out during encoder startup; retrying on the CPU."); continue; }
                     return ProcessingResult.Fail("FFmpeg timed out while compressing the video.", result.StandardError, started.Elapsed);
                 }
 
                 if (!result.Succeeded)
                 {
-                    if (IsHardwareEncoder(encoder, capabilities))
+                    if (IsHardwareEncoder(encoder, capabilities) &&
+                        IsEncoderAttributableFailure(result.StandardError, encoder))
                     {
                         warnings.Add($"{encoder} failed: {FriendlyError(result.StandardError)} Retrying on the CPU.");
                         continue;
@@ -289,7 +412,8 @@ public sealed partial class FFmpegToolsEngine
             }
             catch (Exception ex)
             {
-                if (IsHardwareEncoder(encoder, capabilities))
+                if (IsHardwareEncoder(encoder, capabilities) &&
+                    IsEncoderAttributableFailure(ex.Message, encoder))
                 {
                     warnings.Add($"{encoder} failed: {ex.Message} Retrying on the CPU.");
                     continue;
@@ -314,11 +438,11 @@ public sealed partial class FFmpegToolsEngine
 
     private List<string> BuildCompressArgs(ProcessingRequest request, VideoToolSettings settings, VideoEncodePlan plan,
         string? filter, VideoAudioPlan audioPlan, bool useBitrate, int bitrate, int pass, string passLog,
-        bool isFirstPass, string outputPath)
+        bool isFirstPass, string outputPath, List<string>? warnings = null)
     {
         var args = BaseVideoInput(request.InputPath);
         if (!string.IsNullOrWhiteSpace(filter)) args.AddRange(["-vf", filter]);
-        AddVideoEncoderArgs(args, plan, useBitrate, bitrate, pass, passLog);
+        AddVideoEncoderArgs(args, plan, useBitrate, bitrate, pass, passLog, request.InputInfo, warnings);
         if (isFirstPass)
         {
             args.AddRange(["-an", "-sn", "-dn", "-f", "null", outputPath]);
@@ -354,6 +478,8 @@ public sealed partial class FFmpegToolsEngine
                 request.TempOutputPath
             };
             var result = await RunVideoCommandAsync(args, length, progress, null, TimeSpan.FromHours(12), cancellationToken);
+            // FF-23: a cancelled copy must not fall through to re-encode.
+            if (result.WasCancelled) throw new OperationCanceledException(cancellationToken);
             if (result.Succeeded && File.Exists(request.TempOutputPath) && new FileInfo(request.TempOutputPath).Length > 0)
             {
                 warnings.Add("Stream-copy trimming cuts at the nearest keyframe; enable frame-accurate trim to re-encode.");
@@ -377,7 +503,7 @@ public sealed partial class FFmpegToolsEngine
                 args.AddRange(["-ss", F(settings.TrimStartSeconds), "-t", F(length)]);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
             }, warnings, cancellationToken);
@@ -388,6 +514,8 @@ public sealed partial class FFmpegToolsEngine
     {
         var paths = MergePaths(request.InputPath, settings.MergeInputPaths);
         if (paths.Count < 2) return ProcessingResult.Fail("Add at least two videos to merge.");
+        if (paths.Count > MaxVideoMergeInputs)
+            return ProcessingResult.Fail($"At most {MaxVideoMergeInputs} videos can be merged at once ({paths.Count} were given).");
         var infos = new List<MediaInfo>();
         foreach (var path in paths)
         {
@@ -421,6 +549,8 @@ public sealed partial class FFmpegToolsEngine
                     request.TempOutputPath]);
                 var result = await RunVideoCommandAsync(args, totalDuration, progress, null,
                     TimeSpan.FromHours(12), cancellationToken);
+                // FF-23: cancellation must not fall through to re-encode.
+                if (result.WasCancelled) throw new OperationCanceledException(cancellationToken);
                 if (result.Succeeded && File.Exists(request.TempOutputPath) && new FileInfo(request.TempOutputPath).Length > 0)
                 {
                     warnings.Add("The videos were stream-copied into a single file without re-encoding.");
@@ -431,6 +561,11 @@ public sealed partial class FFmpegToolsEngine
                 }
 
                 warnings.Add("Stream-copy merge was not possible; the videos were re-encoded to a common format.");
+            }
+            catch (OperationCanceledException)
+            {
+                // FF-23: never convert cancellation into a re-encode attempt.
+                throw;
             }
             catch (Exception ex)
             {
@@ -453,7 +588,8 @@ public sealed partial class FFmpegToolsEngine
         var audioPlan = anyAudio
             ? new VideoAudioPlan(false, false, ResolveVideoAudioEncoder(outputFormatId, capabilities), settings.AudioBitrateKbps)
             : VideoAudioPlan.NoAudio;
-        warnings.Add("Re-encoded merging scales each input to a common resolution and frame rate; subtitle streams are not preserved.");
+        warnings.Add("Re-encoded merging scales each input to a common resolution and frame rate; " +
+                       "audio is resampled to 48 kHz stereo for concatenation; subtitle streams are not preserved.");
         if (!anyAudio) warnings.Add("None of the inputs contained audio, so the merged video has no audio stream.");
 
         return await ExecuteWithVideoEncoderAsync(request, settings, progress, totalDuration, capabilities, plan,
@@ -464,13 +600,15 @@ public sealed partial class FFmpegToolsEngine
                 var filters = new List<string>();
                 for (var i = 0; i < infos.Count; i++)
                 {
-                    filters.Add($"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos," +
+                    // FF-13: first video/audio stream per input only
+                    // ([i:v]/[i:a] bound every matching stream).
+                    filters.Add($"[{i}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos," +
                                 $"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={F(fps)}[v{i}]");
                     if (anyAudio)
                     {
                         var duration = infos[i].DurationSeconds ?? 0;
                         if (infos[i].AudioCodec is not null)
-                            filters.Add($"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]");
+                            filters.Add($"[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]");
                         else
                             filters.Add($"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={F(Math.Max(0.1, duration))},asetpts=PTS-STARTPTS[a{i}]");
                     }
@@ -483,11 +621,11 @@ public sealed partial class FFmpegToolsEngine
                     : $"{streams}concat=n={infos.Count}:v=1:a=0[vout]");
                 args.AddRange(["-filter_complex", string.Join(";", filters), "-map", "[vout]"]);
                 if (anyAudio) args.AddRange(["-map", "[aout]"]);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 if (anyAudio)
                 {
                     args.AddRange(["-c:a", audioPlan.EncoderId, "-b:a",
-                        Math.Clamp(audioPlan.BitrateKbps, 8, 512).ToString(CultureInfo.InvariantCulture) + "k"]);
+                        Math.Clamp(audioPlan.BitrateKbps, 8, 1536).ToString(CultureInfo.InvariantCulture) + "k"]);
                 }
                 else args.Add("-an");
                 AppendVideoMetadataAndOutput(args, settings, outputFormatId, request.TempOutputPath);
@@ -515,7 +653,7 @@ public sealed partial class FFmpegToolsEngine
                 args.AddRange(["-vf", filter]);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
             }, warnings, cancellationToken);
@@ -541,7 +679,7 @@ public sealed partial class FFmpegToolsEngine
                 if (!string.IsNullOrWhiteSpace(filter)) args.AddRange(["-vf", filter]);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
             }, warnings, cancellationToken);
@@ -557,11 +695,9 @@ public sealed partial class FFmpegToolsEngine
         var color = await GetColorInfoAsync(request.InputPath, cancellationToken);
         var warnings = new List<string>(planWarnings);
         var knownHdr = color is not null && IsHdrTransfer(color.Value.Transfer);
-        var highBitDepth = request.InputInfo?.ColorSpace is { } pixelFormat &&
-                           (pixelFormat.Contains("10", StringComparison.OrdinalIgnoreCase) ||
-                            pixelFormat.Contains("12", StringComparison.OrdinalIgnoreCase) ||
-                            pixelFormat.Contains("p010", StringComparison.OrdinalIgnoreCase) ||
-                            pixelFormat.Contains("p016", StringComparison.OrdinalIgnoreCase));
+        // FF-20: ColorSpace now carries the real color_space; the pixel
+        // format (bit-depth signal) lives in Tags["pix_fmt"].
+        var highBitDepth = MediaPixFmt.IsHighBitDepth(request.InputInfo);
         if (!knownHdr && !highBitDepth)
             return ProcessingResult.Fail(
                 "The input does not carry HDR transfer metadata (PQ or HLG). HDR-to-SDR conversion is not applicable to this file.");
@@ -582,7 +718,7 @@ public sealed partial class FFmpegToolsEngine
                 args.AddRange(["-vf", filter]);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 args.AddRange(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
@@ -594,7 +730,7 @@ public sealed partial class FFmpegToolsEngine
     {
         var duration = await GetDurationAsync(request, cancellationToken);
         var time = Math.Clamp(settings.ThumbnailTimeSeconds, 0, duration > 0 ? Math.Max(0, duration - 0.1) : 0);
-        var formatId = settings.ThumbnailFormatId;
+        var formatId = (settings.ThumbnailFormatId ?? "").Trim().ToLowerInvariant();
         var args = new List<string>
         {
             "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", "-loglevel", "warning",
@@ -663,7 +799,9 @@ public sealed partial class FFmpegToolsEngine
                    CompatibilityMatrix.CanCopyAudio(settings.ExtractAudioFormatId, inputCodec);
         var args = BuildAudioInput(request.InputPath);
         args.AddRange(["-map", $"0:a:{Math.Max(0, settings.AudioStreamIndex)}?", "-vn", "-sn", "-dn"]);
-        var encoder = ResolveAudioEncoder(settings.ExtractAudioFormatId);
+        var encoder = copy ? string.Empty
+            : await ResolveAudioEncoderAsync(settings.ExtractAudioFormatId, settings.ExtractAudioCodecId,
+                settings.ExtractAudioEncoderId, cancellationToken);
         AppendAudioOutput(args, request, settings.ExtractAudioFormatId, encoder, settings.AudioBitrateKbps,
             0, 0, copy, true);
         var started = Stopwatch.StartNew();
@@ -696,7 +834,7 @@ public sealed partial class FFmpegToolsEngine
         if (duration > 0 && replacement.DurationSeconds is > 0 &&
             Math.Abs(duration - replacement.DurationSeconds.Value) > Math.Max(1.5, duration * 0.03))
             warnings.Add($"The replacement audio is {replacement.DurationSeconds:0.0}s while the video is {duration:0.0}s; the output will follow the shorter or longer stream as determined by FFmpeg.");
-        if (Math.Abs(settings.AudioOffsetSeconds) > 0.001)
+        if (settings.OffsetAudio && Math.Abs(settings.AudioOffsetSeconds) > 0.001)
             warnings.Add($"Audio offset {settings.AudioOffsetSeconds:0.###}s applied. Check synchronisation before sharing.");
 
         var videoCopy = request.InputInfo?.VideoCodec is not null &&
@@ -710,17 +848,50 @@ public sealed partial class FFmpegToolsEngine
         if (!videoCopy) warnings.Add("The source video codec is not compatible with the selected container, so the video was re-encoded.");
 
         var arguments = BaseVideoInput(request.InputPath);
-        if (Math.Abs(settings.AudioOffsetSeconds) > 0.001)
+        if (settings.OffsetAudio && Math.Abs(settings.AudioOffsetSeconds) > 0.001)
             arguments.AddRange(["-itsoffset", F(settings.AudioOffsetSeconds)]);
         arguments.AddRange(["-i", settings.ReplacementAudioPath, "-map", "0:v:0", "-map", "1:a:0?"]);
         if (videoCopy) arguments.AddRange(["-c:v", "copy"]);
-        else AddVideoEncoderArgs(arguments, plan, plan.UseBitrate, plan.BitrateKbps, 0, null);
+        else AddVideoEncoderArgs(arguments, plan, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
         if (audioPlan.Copy) arguments.AddRange(["-c:a", "copy"]);
         else arguments.AddRange(["-c:a", audioPlan.EncoderId, "-b:a",
-            Math.Clamp(audioPlan.BitrateKbps, 8, 512).ToString(CultureInfo.InvariantCulture) + "k"]);
-        var subtitleCodec = ResolveSubtitleCodec(settings.ContainerFormatId);
-        if (subtitleCodec is null) arguments.Add("-sn");
-        else arguments.AddRange(["-map", "0:s?", "-c:s", subtitleCodec]);
+            Math.Clamp(audioPlan.BitrateKbps, 8, 1536).ToString(CultureInfo.InvariantCulture) + "k"]);
+        // FF-03: bitmap sources cannot become text subtitles here either.
+        if (CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId) &&
+            settings.SubtitleMode != SubtitleToolMode.Drop)
+        {
+            var plannedReplaceCodec = settings.SubtitleMode == SubtitleToolMode.Embed
+                ? ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId, request.InputInfo, out _)
+                : ResolveSubtitleCodec(settings.ContainerFormatId) ?? "copy";
+            if (!string.Equals(plannedReplaceCodec, "copy", StringComparison.OrdinalIgnoreCase) &&
+                request.InputInfo?.Streams.Any(s => s.Type == "subtitle" && IsBitmapSubtitle(s.Codec)) == true)
+                return ProcessingResult.Fail("Bitmap subtitle tracks (PGS/DVD/DVB) cannot be converted to text subtitles in this container. Use a Matroska (.mkv) copy or extract the subtitles instead.");
+        }
+        if (!CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId))
+        {
+            arguments.Add("-sn");
+            var replaceDropWarning = GetSubtitleDropWarning(settings, settings.ContainerFormatId, request.InputInfo);
+            if (replaceDropWarning is not null) warnings.Add(replaceDropWarning);
+        }
+        else if (settings.SubtitleMode == SubtitleToolMode.Embed)
+        {
+            var subtitleCodec = ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId,
+                request.InputInfo, out var subtitleTranscodeWarning);
+            if (subtitleTranscodeWarning is not null) warnings.Add(subtitleTranscodeWarning);
+            arguments.AddRange(["-map", "0:s?", "-c:s", subtitleCodec]);
+        }
+        else if (settings.SubtitleMode == SubtitleToolMode.Drop)
+        {
+            // FF-09: an explicit Drop must drop (previously fell into the
+            // transcode mapping below and kept subtitles).
+            arguments.Add("-sn");
+        }
+        else
+        {
+            var subtitleCodec = ResolveSubtitleCodec(settings.ContainerFormatId);
+            if (subtitleCodec is null) arguments.Add("-sn");
+            else arguments.AddRange(["-map", "0:s?", "-c:s", subtitleCodec]);
+        }
         AppendVideoMetadataAndOutput(arguments, settings, settings.ContainerFormatId, request.TempOutputPath);
 
         var started = Stopwatch.StartNew();
@@ -745,7 +916,8 @@ public sealed partial class FFmpegToolsEngine
                 return ProcessingResult.Fail("The selected subtitle stream was not found.");
             if (IsBitmapSubtitle(subtitle.Codec))
                 return ProcessingResult.Fail("Image-based subtitles cannot be converted to text without OCR.");
-            var format = settings.SubtitleFormatId is "vtt" ? "webvtt" : settings.SubtitleFormatId;
+            var subtitleFormatId = (settings.SubtitleFormatId ?? "").Trim().ToLowerInvariant();
+            var format = subtitleFormatId is "vtt" ? "webvtt" : subtitleFormatId;
             var args = new List<string>
             {
                 "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", "-loglevel", "warning",
@@ -763,11 +935,83 @@ public sealed partial class FFmpegToolsEngine
                 [$"{subtitle.Codec} subtitle track {settings.SubtitleStreamIndex} converted to {settings.SubtitleFormatId.ToUpperInvariant()}."]);
         }
 
+        var preWarnings = new List<string>();
+        if (CanStreamCopyForSubtitles(settings, info))
+        {
+            // FF-10: subtitle-only change — stream-copy audio/video
+            // verbatim instead of always re-encoding the video.
+            var copyCapabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
+            var copyAudioPlan = ResolveVideoAudioPlan(settings, settings.ContainerFormatId, copyCapabilities, request.InputInfo);
+            var copyWarnings = new List<string>
+            {
+                settings.SubtitleMode == SubtitleToolMode.Drop
+                    ? "Subtitle streams were removed as requested; audio and video were stream-copied without re-encoding."
+                    : "Audio and video were stream-copied without re-encoding; only the subtitle streams were changed."
+            };
+            var copyArgs = BaseVideoInput(request.InputPath);
+            copyArgs.AddRange(["-map", "0:v:0", "-c:v", "copy"]);
+            var audioStreamCopy = !copyAudioPlan.None && info?.AudioCodec is not null &&
+                                  CompatibilityMatrix.CanCopyAudio(settings.ContainerFormatId, info.AudioCodec) &&
+                                  (copyAudioPlan.Copy ||
+                                   string.Equals(settings.AudioCodecId, info.AudioCodec, StringComparison.OrdinalIgnoreCase));
+            if (copyAudioPlan.None) copyArgs.Add("-an");
+            else
+            {
+                copyArgs.AddRange(["-map", "0:a:0?"]);
+                if (audioStreamCopy) copyArgs.AddRange(["-c:a", "copy"]);
+                else copyArgs.AddRange(["-c:a", copyAudioPlan.EncoderId, "-b:a",
+                    Math.Clamp(copyAudioPlan.BitrateKbps, 8, 1536).ToString(CultureInfo.InvariantCulture) + "k"]);
+            }
+            if (settings.SubtitleMode == SubtitleToolMode.Drop)
+            {
+                copyArgs.Add("-sn");
+            }
+            else
+            {
+                var subtitleCodec = ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId,
+                    request.InputInfo, out var subtitleTranscodeWarning);
+                if (subtitleTranscodeWarning is not null) copyWarnings.Add(subtitleTranscodeWarning);
+                copyArgs.AddRange(["-map", "0:s?", "-c:s", subtitleCodec]);
+            }
+            AppendVideoMetadataAndOutput(copyArgs, settings, settings.ContainerFormatId, request.TempOutputPath);
+            var copyDuration = await GetDurationAsync(request, cancellationToken);
+            var copyResult = await RunVideoCommandAsync(copyArgs, copyDuration, progress, null,
+                TimeSpan.FromHours(12), cancellationToken);
+            if (copyResult.WasCancelled) throw new OperationCanceledException(cancellationToken);
+            if (copyResult.Succeeded && File.Exists(request.TempOutputPath) && new FileInfo(request.TempOutputPath).Length > 0)
+            {
+                var copyVerification = await VerifyVideoOutputAsync(request, settings, request.TempOutputPath, cancellationToken);
+                if (copyVerification.IsValid)
+                {
+                    progress.Report(ProcessingProgress.Percent(1, "Video ready."));
+                    return ProcessingResult.Ok(request.TempOutputPath, copyVerification.ActualInfo,
+                        new FileInfo(request.TempOutputPath).Length, copyResult.Duration, copyVerification, copyWarnings);
+                }
+            }
+
+            _logger.LogWarning("Subtitle-only stream copy failed for {Input}; falling back to re-encoding", request.InputPath);
+            preWarnings.Add("Subtitle-only stream copy was not possible; the video was re-encoded.");
+            try { if (File.Exists(request.TempOutputPath)) File.Delete(request.TempOutputPath); } catch { }
+        }
+
         var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
-        var plan = ResolveVideoPlan(settings, capabilities, out var planWarnings);
+        VideoEncodePlan plan;
+        List<string> planWarnings;
+        try
+        {
+            plan = ResolveVideoPlan(settings, capabilities, out planWarnings);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // B4: validation normally rejects this earlier; surface the
+            // specific reason instead of the generic catch in ProcessAsync.
+            return ProcessingResult.Fail(ex.Message, ex.ToString());
+        }
+
         var audioPlan = ResolveVideoAudioPlan(settings, settings.ContainerFormatId, capabilities, request.InputInfo);
         var duration = await GetDurationAsync(request, cancellationToken);
         var warnings = new List<string>(planWarnings);
+        warnings.AddRange(preWarnings);
         if (settings.SubtitleMode == SubtitleToolMode.Drop)
             warnings.Add("Subtitle streams were removed as requested.");
         else if ((info?.SubtitleStreamCount ?? 0) == 0)
@@ -778,7 +1022,7 @@ public sealed partial class FFmpegToolsEngine
                 var args = BaseVideoInput(request.InputPath);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
             }, warnings, cancellationToken);
@@ -788,16 +1032,16 @@ public sealed partial class FFmpegToolsEngine
         IProgress<ProcessingProgress> progress, CancellationToken cancellationToken)
     {
         var capabilities = await _capabilities.GetAsync(cancellationToken: cancellationToken);
-        var plan = ResolveVideoPlan(settings, capabilities, out var planWarnings);
         var audioPlan = ResolveVideoAudioPlan(settings, settings.ContainerFormatId, capabilities, request.InputInfo);
         var duration = await GetDurationAsync(request, cancellationToken);
         var sameContainer = string.Equals(request.InputInfo?.FormatId, settings.ContainerFormatId,
             StringComparison.OrdinalIgnoreCase);
         var videoCopy = sameContainer && request.InputInfo?.VideoCodec is not null &&
                         CompatibilityMatrix.CanCopyVideo(settings.ContainerFormatId, request.InputInfo.VideoCodec);
-        var warnings = new List<string>(planWarnings);
+        var warnings = new List<string>();
         if (!sameContainer)
             warnings.Add("Changing the container requires re-encoding the video and audio.");
+        string? subtitleTranscodeWarning = null;
 
         if (videoCopy)
         {
@@ -806,21 +1050,56 @@ public sealed partial class FFmpegToolsEngine
             if (audioPlan.None) args.Add("-an");
             else if (audioPlan.Copy) args.AddRange(["-c:a", "copy"]);
             else args.AddRange(["-c:a", audioPlan.EncoderId, "-b:a",
-                Math.Clamp(audioPlan.BitrateKbps, 8, 512).ToString(CultureInfo.InvariantCulture) + "k"]);
-            var subtitleCodec = ResolveSubtitleCodec(settings.ContainerFormatId);
-            if (subtitleCodec is null) args.Add("-sn");
-            else args.AddRange(["-c:s", subtitleCodec]);
+                Math.Clamp(audioPlan.BitrateKbps, 8, 1536).ToString(CultureInfo.InvariantCulture) + "k"]);
+            if (!CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId))
+            {
+                args.Add("-sn");
+            }
+            else
+            {
+                // B7: metadata remux copies subtitles verbatim where the
+                // container allows it; any transcoding is made explicit.
+                var subtitleCodec = ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId,
+                    request.InputInfo, out subtitleTranscodeWarning);
+                args.AddRange(["-c:s", subtitleCodec]);
+            }
+
             AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
+            // FF-10: surface a subtitle transcode/drop warning on every
+            // exit path, not only when the remux succeeds.
+            if (subtitleTranscodeWarning is not null && !warnings.Contains(subtitleTranscodeWarning))
+                warnings.Add(subtitleTranscodeWarning);
+            var subtitleDropWarning = GetSubtitleDropWarning(settings, settings.ContainerFormatId, request.InputInfo);
+            if (subtitleDropWarning is not null && !warnings.Contains(subtitleDropWarning))
+                warnings.Add(subtitleDropWarning);
             var result = await RunVideoCommandAsync(args, duration, progress, null, TimeSpan.FromHours(12), cancellationToken);
+            // FF-23: a cancelled remux must not fall through to re-encode.
+            if (result.WasCancelled) throw new OperationCanceledException(cancellationToken);
             if (result.Succeeded && File.Exists(request.TempOutputPath) && new FileInfo(request.TempOutputPath).Length > 0)
             {
                 var verification = await VerifyVideoOutputAsync(request, settings, request.TempOutputPath, cancellationToken);
                 if (verification.IsValid)
+                {
                     return ProcessingResult.Ok(request.TempOutputPath, verification.ActualInfo,
                         new FileInfo(request.TempOutputPath).Length, result.Duration, verification, warnings);
+                }
             }
 
             warnings.Add("Metadata-only remux was not possible; the video was re-encoded.");
+        }
+
+        // B4: resolve the encode plan only when encoding is actually
+        // required (different/incompatible container, or remux failed),
+        // so a copy-compatible metadata job never throws here.
+        VideoEncodePlan plan;
+        try
+        {
+            plan = ResolveVideoPlan(settings, capabilities, out var encodePlanWarnings);
+            warnings.AddRange(encodePlanWarnings);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ProcessingResult.Fail(ex.Message, ex.ToString());
         }
 
         return await ExecuteWithVideoEncoderAsync(request, settings, progress, duration, capabilities, plan,
@@ -829,16 +1108,70 @@ public sealed partial class FFmpegToolsEngine
                 var args = BaseVideoInput(request.InputPath);
                 AppendVideoAudio(args, settings, audioPlan, "0:a:0?");
                 AppendVideoSubtitles(args, settings, settings.ContainerFormatId, request.InputInfo);
-                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null);
+                AddVideoEncoderArgs(args, plan with { EncoderId = encoder }, plan.UseBitrate, plan.BitrateKbps, 0, null, request.InputInfo, warnings);
                 AppendVideoMetadataAndOutput(args, settings, settings.ContainerFormatId, request.TempOutputPath);
                 return args;
             }, warnings, cancellationToken);
     }
 
+    // FF-02: hardware->software fallback only for encoder-attributable
+    // failures (mirrors FFmpegEngine.ShouldRetryWithSoftwareEncoder).
+    // Input/filter/muxer errors and bare timeouts reproduce identically on
+    // software and must not multiply wall-clock (up to ~96h with two-pass).
+    private static bool IsEncoderAttributableFailure(string stderr, string encoderId)
+    {
+        if (ContainsInputError(stderr)) return false;
+        if (string.IsNullOrWhiteSpace(stderr)) return false;
+        string[] phrases =
+        [
+            "Error while opening encoder", "Unknown encoder", "Could not open encoder",
+            "Failed to open encoder", "Could not find encoder", "Cannot load",
+            "InitializeEncoder failed", "failed to initialize encoder", "Error initializing encoder",
+            "Cannot open encoder", "failed to init"
+        ];
+        if (phrases.Any(phrase => stderr.Contains(phrase, StringComparison.OrdinalIgnoreCase))) return true;
+        foreach (var line in stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!line.Contains(encoderId, StringComparison.OrdinalIgnoreCase)) continue;
+            string[] markers = ["fail", "error", "could not", "cannot", "unable", "init", "not supported", "no device"];
+            if (markers.Any(marker => line.Contains(marker, StringComparison.OrdinalIgnoreCase))) return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsInputError(string stderr) =>
+        stderr.Contains("Invalid data found when processing input", StringComparison.OrdinalIgnoreCase) ||
+        stderr.Contains("Error opening input", StringComparison.OrdinalIgnoreCase) ||
+        stderr.Contains("moov atom not found", StringComparison.OrdinalIgnoreCase) ||
+        stderr.Contains("matches no streams", StringComparison.OrdinalIgnoreCase) ||
+        stderr.Contains("does not contain any stream", StringComparison.OrdinalIgnoreCase);
+
     private async Task<ProcessingResult> ExecuteWithVideoEncoderAsync(ProcessingRequest request, VideoToolSettings settings,
         IProgress<ProcessingProgress> progress, double duration, FFmpegCapabilities capabilities, VideoEncodePlan plan,
         Func<string, List<string>> buildArgs, List<string> warnings, CancellationToken cancellationToken)
     {
+        var subtitleWarning = GetSubtitleTranscodeWarning(settings, settings.ContainerFormatId, request.InputInfo);
+        if (subtitleWarning is not null && !warnings.Contains(subtitleWarning)) warnings.Add(subtitleWarning);
+        // FF-10: -sn drops inside the builders must be visible here too.
+        var subtitleDropWarning = GetSubtitleDropWarning(settings, settings.ContainerFormatId, request.InputInfo);
+        if (subtitleDropWarning is not null && !warnings.Contains(subtitleDropWarning)) warnings.Add(subtitleDropWarning);
+        // FF-03: never map bitmap subtitles into a text encoder. Merge is
+        // exempt (RA2-01): its builder never maps subtitles (and warns they
+        // won't be preserved), so the guard would false-fail merge re-encodes.
+        if (settings.Tool != VideoToolOperation.Merge &&
+            settings.SubtitleMode != SubtitleToolMode.Drop &&
+            CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId))
+        {
+            var plannedSubtitleCodec = settings.SubtitleMode == SubtitleToolMode.Embed
+                ? ResolveSubtitleCodecPreservingCopy(settings.ContainerFormatId, request.InputInfo, out _)
+                : ResolveSubtitleCodec(settings.ContainerFormatId) ?? "copy";
+            if (!string.Equals(plannedSubtitleCodec, "copy", StringComparison.OrdinalIgnoreCase) &&
+                request.InputInfo?.Streams.Any(s => s.Type == "subtitle" && IsBitmapSubtitle(s.Codec)) == true)
+            {
+                return ProcessingResult.Fail("Bitmap subtitle tracks (PGS/DVD/DVB) cannot be converted to text subtitles in this container. Use Subtitles Embed with a Matroska (.mkv) copy or extract the subtitles instead.");
+            }
+        }
+
         var attempts = GetEncoderAttempts(plan, settings.PreferHardware, capabilities);
         foreach (var encoder in attempts)
         {
@@ -851,15 +1184,20 @@ public sealed partial class FFmpegToolsEngine
                     TimeSpan.FromHours(24), cancellationToken);
                 started.Stop();
                 if (result.WasCancelled) throw new OperationCanceledException(cancellationToken);
-                if (result.TimedOut && IsHardwareEncoder(encoder, capabilities))
+                if (result.TimedOut && IsHardwareEncoder(encoder, capabilities) &&
+                    IsEncoderAttributableFailure(result.StandardError, encoder))
                 {
-                    warnings.Add($"{encoder} timed out; retrying on the CPU.");
+                    warnings.Add($"{encoder} timed out during encoder startup; retrying on the CPU.");
                     continue;
                 }
 
+                if (result.TimedOut)
+                    return ProcessingResult.Fail("FFmpeg timed out while processing the video.", result.StandardError, started.Elapsed);
+
                 if (!result.Succeeded)
                 {
-                    if (IsHardwareEncoder(encoder, capabilities))
+                    if (IsHardwareEncoder(encoder, capabilities) &&
+                        IsEncoderAttributableFailure(result.StandardError, encoder))
                     {
                         warnings.Add($"{encoder} failed: {FriendlyError(result.StandardError)} Retrying on the CPU.");
                         continue;
@@ -883,7 +1221,8 @@ public sealed partial class FFmpegToolsEngine
             }
             catch (Exception ex)
             {
-                if (IsHardwareEncoder(encoder, capabilities))
+                if (IsHardwareEncoder(encoder, capabilities) &&
+                    IsEncoderAttributableFailure(ex.Message, encoder))
                 {
                     warnings.Add($"{encoder} failed: {ex.Message} Retrying on the CPU.");
                     continue;
@@ -954,11 +1293,29 @@ public sealed partial class FFmpegToolsEngine
                     CompatibilityMatrix.CanCopyVideo(settings.ContainerFormatId, input.VideoCodec) => input.VideoCodec,
                 VideoToolOperation.EditMetadata when input?.VideoCodec is not null &&
                     string.Equals(input.FormatId, settings.ContainerFormatId, StringComparison.OrdinalIgnoreCase) => input.VideoCodec,
+                // FF-10: subtitle-only stream copy keeps the source codec;
+                // the re-encode fallback produces the resolved codec. The
+                // allowance below accepts either for this tool.
+                VideoToolOperation.Subtitles when CanStreamCopyForSubtitles(settings, input) => input!.VideoCodec,
                 _ => ResolveExpectedVideoCodec(settings, expectedContainer)
             };
             if (!string.IsNullOrWhiteSpace(expectedVideoCodec) &&
                 !string.Equals(actual.VideoCodec, expectedVideoCodec, StringComparison.OrdinalIgnoreCase))
-                return VerificationResult.Fail($"The output video codec is {actual.VideoCodec}, expected {expectedVideoCodec}.", actual);
+            {
+                var subtitleReencodeEquivalent = settings.Tool == VideoToolOperation.Subtitles &&
+                    CanStreamCopyForSubtitles(settings, input) &&
+                    string.Equals(actual.VideoCodec, ResolveExpectedVideoCodec(settings, expectedContainer), StringComparison.OrdinalIgnoreCase);
+                if (!subtitleReencodeEquivalent)
+                    return VerificationResult.Fail($"The output video codec is {actual.VideoCodec}, expected {expectedVideoCodec}.", actual);
+            }
+
+            // FF-01: audio the tools were asked (or expected) to preserve
+            // must actually be present; silent output must not pass.
+            var expectsAudio = settings.Tool is not (VideoToolOperation.Gif or VideoToolOperation.Thumbnail or VideoToolOperation.ExtractAudio)
+                && !string.Equals(settings.AudioCodecId, FormatIds.None, StringComparison.OrdinalIgnoreCase)
+                && (input?.AudioCodec is not null || settings.Tool == VideoToolOperation.ReplaceAudio);
+            if (expectsAudio && actual.AudioCodec is null)
+                return VerificationResult.Fail("The output has no audio stream, but the source audio was expected to be preserved.", actual);
 
             var expectedDuration = settings.Tool switch
             {
@@ -991,19 +1348,30 @@ public sealed partial class FFmpegToolsEngine
 
             if (settings.Tool == VideoToolOperation.ResizeFrameRate && input is { Width: > 0, Height: > 0 })
             {
-                if (settings.ResizeWidth is > 0 || settings.ResizeHeight is > 0)
+                // FF-11: requested dimensions (width AND height) are hard
+                // gates. Both-requested outputs land exactly on the box
+                // (fit+pad or stretch); single-dimension requests derive
+                // the other side from the source aspect (tolerance for
+                // even rounding).
+                int? expectedWidth = settings.ResizeWidth is > 0 ? RoundEven(settings.ResizeWidth.Value) : null;
+                int? expectedHeight = settings.ResizeHeight is > 0 ? RoundEven(settings.ResizeHeight.Value) : null;
+                if (expectedWidth is null && expectedHeight is not null)
+                    expectedWidth = RoundEven((int)Math.Round(input.Width.Value * (expectedHeight.Value / (double)input.Height.Value)));
+                if (expectedHeight is null && expectedWidth is not null)
+                    expectedHeight = RoundEven((int)Math.Round(input.Height.Value * (expectedWidth.Value / (double)input.Width.Value)));
+                if (expectedWidth is not null || expectedHeight is not null)
                 {
-                    if (actual.Width != input.Width || actual.Height != input.Height)
-                    {
-                        if (settings.ResizeWidth is > 0 && Math.Abs((actual.Width ?? 0) - settings.ResizeWidth.Value) > 2)
-                            issues.Add(ValidationIssue.Warning("video.verify.resize",
-                                $"The output is {actual.Width} × {actual.Height}, requested {settings.ResizeWidth} × {settings.ResizeHeight ?? input.Height}."));
-                    }
+                    var tolerance = expectedWidth is not null && expectedHeight is not null &&
+                                    settings.ResizeWidth is > 0 && settings.ResizeHeight is > 0 ? 2 : 4;
+                    if ((expectedWidth is not null && Math.Abs((actual.Width ?? 0) - expectedWidth.Value) > tolerance) ||
+                        (expectedHeight is not null && Math.Abs((actual.Height ?? 0) - expectedHeight.Value) > tolerance))
+                        return VerificationResult.Fail(
+                            $"The output is {actual.Width} × {actual.Height}, requested {expectedWidth ?? input.Width} × {expectedHeight ?? input.Height}.", actual);
                 }
                 if (settings.FrameRate > 0 && actual.FrameRate is > 0 &&
                     Math.Abs(actual.FrameRate.Value - settings.FrameRate) > 0.25)
-                    issues.Add(ValidationIssue.Warning("video.verify.fps",
-                        $"The output frame rate is {actual.FrameRate:0.###}, requested {settings.FrameRate:0.###}."));
+                    return VerificationResult.Fail(
+                        $"The output frame rate is {actual.FrameRate:0.###}, requested {settings.FrameRate:0.###}.", actual);
             }
 
             if (settings.Tool == VideoToolOperation.Compress && settings.TargetSizeMb > 0)
@@ -1011,8 +1379,8 @@ public sealed partial class FFmpegToolsEngine
                 var targetBytes = (long)(settings.TargetSizeMb * 1024 * 1024);
                 var actualBytes = new FileInfo(outputPath).Length;
                 if (actualBytes > targetBytes * 1.08 + 1024 * 1024)
-                    issues.Add(ValidationIssue.Warning("video.verify.target",
-                        $"The output is {FormatBytes(actualBytes)}, over the requested {settings.TargetSizeMb:0.##} MB target."));
+                    return VerificationResult.Fail(
+                        $"The output is {FormatBytes(actualBytes)}, over the requested {settings.TargetSizeMb:0.##} MB target.", actual);
             }
 
             if (settings.Tool == VideoToolOperation.ReplaceAudio)
@@ -1029,6 +1397,27 @@ public sealed partial class FFmpegToolsEngine
                 CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId) &&
                 (actual.SubtitleStreamCount ?? 0) < input.SubtitleStreamCount)
                 issues.Add(ValidationIssue.Warning("video.verify.subtitles", "Some subtitle streams were not preserved."));
+
+            // B7: for Embed, verify the subtitle codec was actually copied
+            // when the container allows it; a differing codec means the
+            // streams were transcoded and must not be reported as a copy.
+            if (settings.SubtitleMode == SubtitleToolMode.Embed && input?.SubtitleStreamCount is > 0 &&
+                CompatibilityMatrix.ContainerSupportsSubtitles(settings.ContainerFormatId))
+            {
+                var sourceSubtitles = input.Streams.Where(s => s.Type == "subtitle" && s.Codec is not null)
+                    .OrderBy(s => s.Index).Select(s => s.Codec!).ToList();
+                var actualSubtitles = actual.Streams.Where(s => s.Type == "subtitle" && s.Codec is not null)
+                    .OrderBy(s => s.Index).Select(s => s.Codec!).ToList();
+                var copied = sourceSubtitles.Count == actualSubtitles.Count &&
+                             sourceSubtitles.Zip(actualSubtitles).All(pair =>
+                                 string.Equals(NormalizeSubtitleCodec(pair.First), NormalizeSubtitleCodec(pair.Second),
+                                     StringComparison.OrdinalIgnoreCase));
+                if (!copied && sourceSubtitles.Count > 0 && actualSubtitles.Count > 0)
+                    issues.Add(ValidationIssue.Warning("video.verify.subtitles.transcoded",
+                        $"Subtitle streams were transcoded to {string.Join("/", actualSubtitles.Distinct(StringComparer.OrdinalIgnoreCase))} " +
+                        $"instead of copied (source: {string.Join("/", sourceSubtitles.Distinct(StringComparer.OrdinalIgnoreCase))}); " +
+                        "the selected container cannot store the source subtitle codec verbatim."));
+            }
 
             var info = actual with { EngineId = Id };
             return new VerificationResult
@@ -1079,16 +1468,40 @@ public sealed partial class FFmpegToolsEngine
             var file = new FileInfo(outputPath);
             if (!file.Exists || file.Length < 4)
                 return VerificationResult.Fail("The subtitle output is empty.");
-            var text = await File.ReadAllTextAsync(outputPath, cancellationToken);
-            var valid = settings.SubtitleFormatId switch
+            // FF-21: scan in chunks instead of loading the whole subtitle
+            // file into memory. A short overlap tail covers markers split
+            // across chunk boundaries; scanning stops once every required
+            // marker has been seen.
+            var subtitleFormat = (settings.SubtitleFormatId ?? "").Trim().ToLowerInvariant();
+            var requiredMarkers = subtitleFormat switch
             {
-                "srt" => text.Contains("-->", StringComparison.Ordinal),
-                "vtt" => text.Contains("WEBVTT", StringComparison.OrdinalIgnoreCase) &&
-                         text.Contains("-->", StringComparison.Ordinal),
-                "ass" => text.Contains("[Script Info]", StringComparison.OrdinalIgnoreCase) &&
-                         text.Contains("[Events]", StringComparison.OrdinalIgnoreCase),
-                _ => false
+                "srt" => new[] { "-->" },
+                "vtt" => new[] { "WEBVTT", "-->" },
+                "ass" => new[] { "[Script Info]", "[Events]" },
+                _ => Array.Empty<string>()
             };
+            var foundMarkers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (requiredMarkers.Length > 0)
+            {
+                await using var stream = File.OpenRead(outputPath);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                var buffer = new char[4096];
+                var carry = "";
+                int read;
+                while ((read = await reader.ReadBlockAsync(buffer.AsMemory(), cancellationToken)) > 0)
+                {
+                    var chunk = carry + new string(buffer, 0, read);
+                    foreach (var marker in requiredMarkers)
+                    {
+                        if (!foundMarkers.Contains(marker) &&
+                            chunk.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                            foundMarkers.Add(marker);
+                    }
+                    if (foundMarkers.Count == requiredMarkers.Length) break;
+                    carry = chunk.Length > 64 ? chunk[^64..] : chunk;
+                }
+            }
+            var valid = requiredMarkers.Length > 0 && foundMarkers.Count == requiredMarkers.Length;
             if (!valid) return VerificationResult.Fail("The subtitle output does not contain the expected structure.");
             var info = new MediaInfo
             {
@@ -1103,6 +1516,11 @@ public sealed partial class FFmpegToolsEngine
             };
             return VerificationResult.Ok(info,
                 $"{settings.SubtitleFormatId.ToUpperInvariant()} subtitles · {FormatBytes(file.Length)}");
+        }
+        catch (OperationCanceledException)
+        {
+            // FF-23: cancellation is not a verification failure.
+            throw;
         }
         catch (Exception ex)
         {
@@ -1145,7 +1563,7 @@ public sealed partial class FFmpegToolsEngine
     {
         warnings = new List<string>();
         var container = settings.Tool == VideoToolOperation.Gif ? "gif" : settings.ContainerFormatId;
-        var requestedCodec = string.IsNullOrWhiteSpace(settings.VideoCodecId) || settings.VideoCodecId == FormatIds.Copy
+        var requestedCodec = string.IsNullOrWhiteSpace(settings.VideoCodecId) || string.Equals(settings.VideoCodecId, FormatIds.Copy, StringComparison.OrdinalIgnoreCase)
             ? DefaultVideoCodec(container)
             : settings.VideoCodecId;
         var codec = capabilities.Capability.VideoCodecs.FirstOrDefault(c =>
@@ -1175,6 +1593,9 @@ public sealed partial class FFmpegToolsEngine
                           ? available.Where(e => e.IsHardware).OrderBy(e => e.Priority).FirstOrDefault()
                           : null)
                       ?? available.OrderBy(e => e.IsHardware).ThenBy(e => e.Priority).First();
+        if (!string.IsNullOrWhiteSpace(settings.VideoEncoderId) &&
+            !string.Equals(encoder.Id, settings.VideoEncoderId, StringComparison.OrdinalIgnoreCase))
+            warnings.Add($"Requested video encoder '{settings.VideoEncoderId}' is unavailable; '{encoder.Id}' will be used instead.");
 
         var definition = CodecCatalog.FindEncoder(encoder.Id);
         var min = definition?.QualityMin ?? 0;
@@ -1187,14 +1608,48 @@ public sealed partial class FFmpegToolsEngine
             VideoCompressionPreset.WebOptimized => (min + span * 0.38, 5000),
             _ => (min + span * 0.45, 6000)
         };
+        // Bitrate-only definitions (e.g. libkvazaar, FF-17) must use
+        // bitrate mode. HasFlag(None) is always true for the zero-valued
+        // None flag, so require the Bitrate flag explicitly instead of
+        // negating None here.
         var useBitrate = definition is null ||
-                         (!definition.RateControl.HasFlag(RateControlCapabilities.ConstantQuality) &&
-                          !definition.RateControl.HasFlag(RateControlCapabilities.Quantizer) &&
-                          !definition.RateControl.HasFlag(RateControlCapabilities.None));
+                         (definition.RateControl.HasFlag(RateControlCapabilities.Bitrate) &&
+                          !definition.RateControl.HasFlag(RateControlCapabilities.ConstantQuality) &&
+                          !definition.RateControl.HasFlag(RateControlCapabilities.Quantizer));
         if (container is "webm" && encoder.Id is "libvpx" or "libvpx-vp9")
             useBitrate = false;
-        if (encoder.Id is "prores_ks" or "gif" or "libopenh264" or "h264_mf" or "hevc_mf")
+        var bitrateOnlyEncoder = encoder.Id is "prores_ks" or "gif" or "libopenh264" or "h264_mf" or "hevc_mf";
+        if (bitrateOnlyEncoder)
             useBitrate = true;
+
+        // FF-08: wire the explicit QualityValue/VideoBitrateKbps settings
+        // into plan resolution. They carry class defaults (23 / 8000) that
+        // the tools UI never sets, so a value differing from the default
+        // is treated as an explicit user/API choice and overrides the
+        // preset-derived value, while untouched defaults keep pure preset
+        // behavior. Encoder capability limits still win: quality is
+        // clamped to the encoder range, and bitrate-only encoders stay in
+        // bitrate mode (with a warning when quality was requested).
+        var explicitQuality = double.IsFinite(settings.QualityValue) && Math.Abs(settings.QualityValue - 23) > 0.001;
+        var explicitBitrate = settings.VideoBitrateKbps != 8000;
+        if (explicitQuality)
+        {
+            var clamped = Math.Clamp(Math.Round(settings.QualityValue), min, max);
+            if (Math.Abs(clamped - settings.QualityValue) > 0.001)
+                warnings.Add($"Quality {settings.QualityValue:0} is outside the {encoder.DisplayName} range ({min}-{max}); {clamped:0} will be used.");
+            quality = clamped;
+            if (bitrateOnlyEncoder)
+                warnings.Add($"{encoder.DisplayName} encodes at a target bitrate only; the requested quality value was ignored.");
+            else
+                useBitrate = false;
+        }
+        if (explicitBitrate)
+        {
+            bitrate = Math.Clamp(settings.VideoBitrateKbps, 100, 200_000);
+            if (!bitrateOnlyEncoder)
+                useBitrate = true;
+        }
+
         if (settings.CompressionPreset == VideoCompressionPreset.WebOptimized &&
             (container is not ("mp4" or "mov") || !string.Equals(codec.Id, "h264", StringComparison.OrdinalIgnoreCase)))
             warnings.Add("Web Optimized is most compatible with MP4, H.264 and AAC.");
@@ -1226,7 +1681,7 @@ public sealed partial class FFmpegToolsEngine
     private static bool SupportsTwoPass(string encoderId) =>
         encoderId is "libvpx-vp9" or "libvpx" or "libaom-av1" or "libsvtav1";
 
-    private static string DefaultVideoCodec(string container) => container switch
+    private static string DefaultVideoCodec(string container) => (container ?? "").Trim().ToLowerInvariant() switch
     {
         "webm" => "vp9",
         "avi" => "mpeg4",
@@ -1237,7 +1692,7 @@ public sealed partial class FFmpegToolsEngine
 
     private static string? ResolveExpectedVideoCodec(VideoToolSettings settings, string container)
     {
-        var requested = string.IsNullOrWhiteSpace(settings.VideoCodecId) || settings.VideoCodecId == FormatIds.Copy
+        var requested = string.IsNullOrWhiteSpace(settings.VideoCodecId) || string.Equals(settings.VideoCodecId, FormatIds.Copy, StringComparison.OrdinalIgnoreCase)
             ? DefaultVideoCodec(container)
             : settings.VideoCodecId;
         var codec = CodecCatalog.FindVideoCodec(requested);
@@ -1299,6 +1754,13 @@ public sealed partial class FFmpegToolsEngine
                 VideoCompressionPreset.WebOptimized => "5",
                 _ => "4"
             },
+            "libkvazaar" => preset switch
+            {
+                VideoCompressionPreset.MaximumQuality => "slow",
+                VideoCompressionPreset.SmallestFile => "ultrafast",
+                VideoCompressionPreset.WebOptimized => "fast",
+                _ => "medium"
+            },
             "prores_ks" => preset switch
             {
                 VideoCompressionPreset.MaximumQuality => "hq",
@@ -1310,9 +1772,9 @@ public sealed partial class FFmpegToolsEngine
     }
 
     private void AddVideoEncoderArgs(List<string> args, VideoEncodePlan plan, bool useBitrate, int bitrate,
-        int pass, string? passLog)
+        int pass, string? passLog, MediaInfo? input = null, List<string>? warnings = null)
     {
-        var encoderId = plan.EncoderId;
+        var encoderId = plan.EncoderId.ToLowerInvariant();
         args.AddRange(["-c:v", encoderId]);
         if (encoderId == "prores_ks")
         {
@@ -1320,7 +1782,12 @@ public sealed partial class FFmpegToolsEngine
             return;
         }
 
-        args.AddRange(["-pix_fmt", "yuv420p"]);
+        // FF-18: 10-bit output where the encoder accepts it, explicit
+        // warning about the 8-bit reduction otherwise (was silent yuv420p).
+        var pixFmt = MediaPixFmt.ChooseOutputPixFmt(encoderId, input, out var pixFmtWarning);
+        if (pixFmtWarning is not null && warnings is not null && !warnings.Contains(pixFmtWarning))
+            warnings.Add(pixFmtWarning);
+        args.AddRange(["-pix_fmt", pixFmt]);
         var q = plan.Quality.ToString(CultureInfo.InvariantCulture);
         var bitrateText = Math.Clamp(bitrate, 100, 100000).ToString(CultureInfo.InvariantCulture) + "k";
         if (encoderId.Contains("_amf", StringComparison.Ordinal))
@@ -1373,6 +1840,22 @@ public sealed partial class FFmpegToolsEngine
                 if (encoderId == "libvpx-vp9") args.AddRange(["-row-mt", "1"]);
             }
         }
+        else if (encoderId == "libkvazaar")
+        {
+            // FF-17: Kvazaar previously fell through with no bitrate or
+            // preset at all. Its catalog definition is bitrate-only, so
+            // emit the planned bitrate. Mirror the neighbouring -preset
+            // branches, and also pass preset= via -kvazaar-params: the
+            // bundled ffmpeg's libkvazaar wrapper ignores the generic
+            // -preset AVOption ("has not been used for any stream"), while
+            // kvazaar-params preset=... is applied ("Using preset ...").
+            var kvazaarPreset = plan.Preset ?? "medium";
+            var kvazaarParams = useBitrate
+                ? $"preset={kvazaarPreset}"
+                : $"preset={kvazaarPreset},qp={q}";
+            args.AddRange(["-preset", kvazaarPreset, "-kvazaar-params", kvazaarParams]);
+            if (useBitrate) args.AddRange(["-b:v", bitrateText]);
+        }
         else if (encoderId == "mpeg4")
         {
             if (useBitrate) args.AddRange(["-b:v", bitrateText]);
@@ -1398,13 +1881,14 @@ public sealed partial class FFmpegToolsEngine
         else
         {
             args.AddRange(["-c:a", audio.EncoderId, "-b:a",
-                Math.Clamp(audio.BitrateKbps, 8, 512).ToString(CultureInfo.InvariantCulture) + "k"]);
+                Math.Clamp(audio.BitrateKbps, 8, 1536).ToString(CultureInfo.InvariantCulture) + "k"]);
         }
     }
 
     private static void AppendVideoSubtitles(List<string> args, VideoToolSettings settings, string containerId,
         MediaInfo? input)
     {
+        containerId = (containerId ?? "").Trim().ToLowerInvariant();
         if (settings.SubtitleMode == SubtitleToolMode.Drop ||
             !CompatibilityMatrix.ContainerSupportsSubtitles(containerId))
         {
@@ -1413,23 +1897,117 @@ public sealed partial class FFmpegToolsEngine
         }
 
         args.AddRange(["-map", "0:s?"]);
-        var codec = ResolveSubtitleCodec(containerId) ?? "copy";
-        if (settings.SubtitleMode == SubtitleToolMode.Embed && containerId is "mkv")
-            codec = "copy";
+        // B7: Embed honors stream copy where the container allows it
+        // (mkv copies any subtitle codec; MP4/MOV only mov_text/tx3g;
+        // WebM only WebVTT). Other modes keep the previous mapping.
+        // Transcoding warnings for Embed are surfaced by the processing
+        // methods via GetSubtitleTranscodeWarning.
+        var codec = settings.SubtitleMode == SubtitleToolMode.Embed
+            ? ResolveSubtitleCodecPreservingCopy(containerId, input, out _)
+            : ResolveSubtitleCodec(containerId) ?? "copy";
+        // FF-03 backstop for callers that bypass ExecuteWithVideoEncoderAsync.
+        if (!string.Equals(codec, "copy", StringComparison.OrdinalIgnoreCase) &&
+            input?.Streams.Any(s => s.Type == "subtitle" && IsBitmapSubtitle(s.Codec)) == true)
+            throw new InvalidOperationException("Bitmap subtitle tracks (PGS/DVD/DVB) cannot be converted to text subtitles in this container.");
         args.AddRange(["-c:s", codec]);
     }
 
-    private static string? ResolveSubtitleCodec(string containerId) => containerId switch
+    private static string? ResolveSubtitleCodec(string containerId) =>
+        (containerId ?? "").Trim().ToLowerInvariant() switch
+        {
+            "mp4" or "mov" => "mov_text",
+            "webm" => "webvtt",
+            "mkv" => "srt",
+            _ => null
+        };
+
+    // B7: subtitle codec for Embed/metadata-remux paths. True stream copy
+    // is used when the target container can store the source subtitle
+    // codec verbatim; otherwise the subtitle is transcoded to the
+    // container's text format and transcodeWarning explains that the
+    // source was not copied, so "copy" is never claimed for a transcode.
+    private static string ResolveSubtitleCodecPreservingCopy(string containerId, MediaInfo? input,
+        out string? transcodeWarning)
     {
-        "mp4" or "mov" => "mov_text",
-        "webm" => "webvtt",
-        "mkv" => "srt",
-        _ => null
-    };
+        transcodeWarning = null;
+        var sourceCodecs = input?.Streams
+            .Where(s => s.Type == "subtitle" && s.Codec is not null)
+            .Select(s => s.Codec!)
+            .ToList() ?? new List<string>();
+        var container = (containerId ?? "").Trim().ToLowerInvariant();
+        var resolved = container switch
+        {
+            "mkv" => "copy",
+            "mp4" or "mov" => ResolveMp4SubtitleCodec(sourceCodecs, out transcodeWarning),
+            "webm" => ResolveWebmSubtitleCodec(sourceCodecs, out transcodeWarning),
+            _ => ResolveSubtitleCodec(containerId) ?? "copy"
+        };
+        // FF-10: unknown source codecs (uninspected input) must not
+        // silently become a transcode presented as a copy.
+        if (input is null && transcodeWarning is null && container is "mp4" or "mov" or "webm")
+            transcodeWarning = container == "webm"
+                ? "Subtitle streams (if present) were transcoded to WebVTT because the source subtitle codecs are unknown (input was not inspected); only WebVTT can be copied into WebM."
+                : "Subtitle streams (if present) were transcoded to mov_text because the source subtitle codecs are unknown (input was not inspected); only mov_text/tx3g can be copied into MP4/MOV.";
+        return resolved;
+    }
+
+    private static string ResolveMp4SubtitleCodec(IReadOnlyList<string> sourceCodecs, out string? transcodeWarning)
+    {
+        transcodeWarning = null;
+        if (sourceCodecs.Count > 0 && sourceCodecs.All(IsMovTextSubtitleCodec)) return "copy";
+        if (sourceCodecs.Count > 0)
+            transcodeWarning = "Subtitle streams were transcoded to mov_text because MP4/MOV can only store " +
+                               "mov_text/tx3g subtitles; the source subtitle streams could not be copied verbatim.";
+        return "mov_text";
+    }
+
+    private static string ResolveWebmSubtitleCodec(IReadOnlyList<string> sourceCodecs, out string? transcodeWarning)
+    {
+        transcodeWarning = null;
+        if (sourceCodecs.Count > 0 &&
+            sourceCodecs.All(c => string.Equals(c, "webvtt", StringComparison.OrdinalIgnoreCase))) return "copy";
+        if (sourceCodecs.Count > 0)
+            transcodeWarning = "Subtitle streams were transcoded to WebVTT because WebM can only store WebVTT " +
+                               "subtitles; the source subtitle streams could not be copied verbatim.";
+        return "webvtt";
+    }
+
+    private static bool IsMovTextSubtitleCodec(string codec) =>
+        string.Equals(codec, "mov_text", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(codec, "tx3g", StringComparison.OrdinalIgnoreCase);
+
+    // FF-10: explicit message when builders will -sn (drop) subtitles
+    // because the container cannot store them. Explicit Drop mode is the
+    // user's choice and stays silent here; unknown inputs (null) warn
+    // because present subtitles would be dropped unseen.
+    private static string? GetSubtitleDropWarning(VideoToolSettings settings, string containerId,
+        MediaInfo? input)
+    {
+        if (settings.SubtitleMode == SubtitleToolMode.Drop) return null;
+        if (CompatibilityMatrix.ContainerSupportsSubtitles(containerId)) return null;
+        if (input is not null && (input.SubtitleStreamCount ?? 0) == 0) return null;
+        var display = FormatCatalog.FindById(containerId)?.DisplayName ?? containerId;
+        return input is null
+            ? $"Subtitle streams (if present) will be dropped (-sn) because the {display} container does not support subtitles; the input was not inspected."
+            : $"Subtitle streams were dropped (-sn) because the {display} container does not support subtitles.";
+    }
+
+    private static string? GetSubtitleTranscodeWarning(VideoToolSettings settings, string containerId,
+        MediaInfo? input)
+    {
+        if (settings.SubtitleMode != SubtitleToolMode.Embed ||
+            !CompatibilityMatrix.ContainerSupportsSubtitles(containerId)) return null;
+        _ = ResolveSubtitleCodecPreservingCopy(containerId, input, out var warning);
+        return warning;
+    }
+
+    private static string NormalizeSubtitleCodec(string codec) =>
+        string.Equals(codec, "tx3g", StringComparison.OrdinalIgnoreCase) ? "mov_text" : codec.ToLowerInvariant();
 
     private static void AppendVideoMetadataAndOutput(List<string> args, VideoToolSettings settings, string formatId,
         string outputPath)
     {
+        formatId = (formatId ?? "").Trim().ToLowerInvariant();
         args.AddRange(["-map_metadata", settings.RemoveAllMetadata ? "-1" : "0"]);
         if (!settings.RemoveAllMetadata)
         {
@@ -1466,8 +2044,18 @@ public sealed partial class FFmpegToolsEngine
             {
                 var w = RoundEven(width.Value);
                 var h = RoundEven(height.Value);
-                filters.Add($"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos");
-                filters.Add($"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
+                // FF-08: PreserveAspectRatio honored — preserved means
+                // fit inside the box with padding (no distortion);
+                // unpreserved means stretch exactly to the box.
+                if (settings.PreserveAspectRatio)
+                {
+                    filters.Add($"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos");
+                    filters.Add($"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
+                }
+                else
+                {
+                    filters.Add($"scale={w}:{h}:flags=lanczos");
+                }
             }
             else if (width is > 0)
                 filters.Add($"scale={RoundEven(width.Value)}:-2:flags=lanczos");
@@ -1514,38 +2102,60 @@ public sealed partial class FFmpegToolsEngine
                 return new VideoAudioPlan(false, true, "", settings.AudioBitrateKbps);
         }
 
-        var requested = string.IsNullOrWhiteSpace(settings.AudioCodecId) || settings.AudioCodecId == FormatIds.Copy
+        var requested = string.IsNullOrWhiteSpace(settings.AudioCodecId) || string.Equals(settings.AudioCodecId, FormatIds.Copy, StringComparison.OrdinalIgnoreCase)
             ? DefaultAudioCodec(containerId)
             : settings.AudioCodecId;
-        var codec = capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
-                        string.Equals(c.Id, requested, StringComparison.OrdinalIgnoreCase))
-                    ?? capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
-                        string.Equals(c.Id, DefaultAudioCodec(containerId), StringComparison.OrdinalIgnoreCase));
-        if (codec is null || !CompatibilityMatrix.IsAudioCodecCompatible(containerId, codec.Id))
+        // FF-01: try codecs in preference order (requested/default first,
+        // then every other container-compatible codec) and take the first
+        // with a usable encoder. NoAudio is legitimate only when the
+        // source/request has no audio or no compatible codec has an
+        // encoder at all — never merely because the first-chosen codec's
+        // encoder is missing.
+        var candidates = new List<string>();
+        foreach (var candidateId in new[] { requested, DefaultAudioCodec(containerId) })
         {
-            codec = capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
-                        string.Equals(c.Id, DefaultAudioCodec(containerId), StringComparison.OrdinalIgnoreCase))
-                    ?? capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
-                        CompatibilityMatrix.IsAudioCodecCompatible(containerId, c.Id));
+            if (!candidates.Contains(candidateId, StringComparer.OrdinalIgnoreCase))
+                candidates.Add(candidateId);
         }
-        if (codec is null) return VideoAudioPlan.NoAudio;
-        var encoder = codec.Encoders.FirstOrDefault(e => e.IsAvailable &&
-                          !string.IsNullOrWhiteSpace(settings.AudioEncoderId) &&
-                          string.Equals(e.Id, settings.AudioEncoderId, StringComparison.OrdinalIgnoreCase))
-                      ?? codec.Encoders.FirstOrDefault(e => e.IsAvailable);
-        if (encoder is null) return VideoAudioPlan.NoAudio;
-        return new VideoAudioPlan(false, false, encoder.Id, settings.AudioBitrateKbps);
+        candidates.AddRange(capabilities.Capability.AudioCodecs
+            .Where(c => CompatibilityMatrix.IsAudioCodecCompatible(containerId, c.Id))
+            .Select(c => c.Id));
+        foreach (var candidateId in candidates)
+        {
+            var codec = capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
+                string.Equals(c.Id, candidateId, StringComparison.OrdinalIgnoreCase));
+            if (codec is null || !CompatibilityMatrix.IsAudioCodecCompatible(containerId, codec.Id)) continue;
+            var encoder = codec.Encoders.FirstOrDefault(e => e.IsAvailable &&
+                              !string.IsNullOrWhiteSpace(settings.AudioEncoderId) &&
+                              string.Equals(e.Id, settings.AudioEncoderId, StringComparison.OrdinalIgnoreCase))
+                          ?? codec.Encoders.Where(e => e.IsAvailable).OrderBy(e => e.Priority).FirstOrDefault();
+            if (encoder is not null)
+                return new VideoAudioPlan(false, false, encoder.Id, settings.AudioBitrateKbps);
+        }
+        return VideoAudioPlan.NoAudio;
     }
 
     private static string ResolveVideoAudioEncoder(string containerId, FFmpegCapabilities capabilities)
     {
-        var codec = capabilities.Capability.AudioCodecs.FirstOrDefault(c =>
-                        string.Equals(c.Id, DefaultAudioCodec(containerId), StringComparison.OrdinalIgnoreCase))
-                    ?? capabilities.Capability.AudioCodecs.FirstOrDefault();
-        return codec?.Encoders.FirstOrDefault(e => e.IsAvailable)?.Id ?? "aac";
+        // FF-01: walk container-compatible codecs (default codec first) and
+        // take the first available encoder by catalog Priority, instead of
+        // throwing when the default codec alone is encoder-less.
+        foreach (var codec in capabilities.Capability.AudioCodecs
+                     .OrderBy(c => string.Equals(c.Id, DefaultAudioCodec(containerId), StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                     .ThenBy(c => c.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!CompatibilityMatrix.IsAudioCodecCompatible(containerId, codec.Id)) continue;
+            var encoder = codec.Encoders.Where(e => e.IsAvailable).OrderBy(e => e.Priority).FirstOrDefault();
+            if (encoder is not null) return encoder.Id;
+        }
+        // B1: never fall back to a hardcoded encoder that may have failed
+        // its probe; fail explicitly instead (callers surface this via
+        // FriendlyError in ProcessAsync).
+        throw new InvalidOperationException(
+            "No usable audio encoder is available for this container.");
     }
 
-    private static string DefaultAudioCodec(string containerId) => containerId switch
+    private static string DefaultAudioCodec(string containerId) => (containerId ?? "").Trim().ToLowerInvariant() switch
     {
         "webm" => "opus",
         "avi" => "mp3",
@@ -1566,7 +2176,57 @@ public sealed partial class FFmpegToolsEngine
             i.SampleRate == first.SampleRate && i.Channels == first.Channels &&
             (i.FrameRate is null && first.FrameRate is null ||
              i.FrameRate is not null && first.FrameRate is not null &&
-             Math.Abs(i.FrameRate.Value - first.FrameRate.Value) < 0.05));
+             Math.Abs(i.FrameRate.Value - first.FrameRate.Value) < 0.05) &&
+            // FF-13 extended gates: concat stream-copy concatenates the
+            // first file's stream set, so SAR/pix_fmt/timebase/rotation/
+            // color and the subtitle/data stream sets must also match.
+            (i.RotationDegrees ?? 0) == (first.RotationDegrees ?? 0) &&
+            MergeTagGate(i, first, "pix_fmt") &&
+            MergeTagGate(i, first, "sample_aspect_ratio") &&
+            MergeTagGate(i, first, "time_base") &&
+            MergeTagGate(i, first, "color_space") &&
+            MergeTagGate(i, first, "color_primaries") &&
+            MergeTagGate(i, first, "color_transfer") &&
+            MergeTagGate(i, first, "color_range") &&
+            MergeStreamSetGate(i, first));
+    }
+
+    // Both-present values must match; exactly-one-present is a mismatch
+    // (the concat demuxer would silently drop/mis-map the difference);
+    // both-absent (legacy/hand-built infos without ffprobe tags) passes.
+    private static bool MergeTagGate(MediaInfo candidate, MediaInfo first, string key)
+    {
+        var candidateValue = GetInfoTag(candidate, key);
+        var firstValue = GetInfoTag(first, key);
+        if (candidateValue is null && firstValue is null) return true;
+        if (candidateValue is null || firstValue is null) return false;
+        return string.Equals(NormalizeMergeTag(key, candidateValue), NormalizeMergeTag(key, firstValue),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeMergeTag(string key, string value)
+    {
+        var trimmed = value.Trim();
+        // ffprobe reports SAR 0:1 for square/unknown pixel aspect.
+        return key == "sample_aspect_ratio" && trimmed == "0:1" ? "1:1" : trimmed;
+    }
+
+    private static string? GetInfoTag(MediaInfo info, string key) =>
+        info.Tags is not null && info.Tags.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
+            ? value
+            : null;
+
+    private static bool MergeStreamSetGate(MediaInfo candidate, MediaInfo first)
+    {
+        if (candidate.Streams.Count == 0 || first.Streams.Count == 0)
+            return (candidate.SubtitleStreamCount ?? 0) == (first.SubtitleStreamCount ?? 0);
+        List<string?> CodecsOf(MediaInfo info, string type) => info.Streams
+            .Where(s => string.Equals(s.Type, type, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(s => s.Index).Select(s => s.Codec).ToList();
+        return CodecsOf(candidate, "video").Count == CodecsOf(first, "video").Count &&
+               CodecsOf(candidate, "audio").Count == CodecsOf(first, "audio").Count &&
+               CodecsOf(candidate, "subtitle").SequenceEqual(CodecsOf(first, "subtitle"), StringComparer.OrdinalIgnoreCase) &&
+               CodecsOf(candidate, "data").Count == CodecsOf(first, "data").Count;
     }
 
     private static MediaStreamInfo? GetSubtitleStream(MediaInfo? info, int index) =>

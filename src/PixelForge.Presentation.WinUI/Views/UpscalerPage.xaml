@@ -217,10 +217,52 @@
                                 </RadioButton>
                             </StackPanel>
 
+                            <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="Output format" Style="{StaticResource CaptionTextStyle}" />
+                                <ComboBox ItemsSource="{Binding OutputFormats}" SelectedItem="{Binding SelectedOutputFormat, Mode=TwoWay}"
+                                          DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
+                                <TextBlock loc:Loc.Text="Same as source keeps the original format when the engine can write it; otherwise PNG is used."
+                                           Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Spacing="6" Visibility="{Binding ShowOutputQuality, Converter={StaticResource BoolToVisibility}}">
+                                <Grid>
+                                    <TextBlock loc:Loc.Text="Output quality" Style="{StaticResource CaptionTextStyle}" />
+                                    <TextBlock Text="{Binding OutputQuality, Converter={StaticResource Localize}}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
+                                </Grid>
+                                <Slider Minimum="1" Maximum="100" StepFrequency="1" Value="{Binding OutputQuality, Mode=TwoWay}" />
+                            </StackPanel>
+                            <StackPanel Spacing="4">
+                                <TextBlock loc:Loc.Text="Destination" Style="{StaticResource CaptionTextStyle}" />
+                                <Grid ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="6" Padding="9,6">
+                                        <TextBlock Text="{Binding OutputDirectory, Converter={StaticResource Localize}}" FontSize="11" TextTrimming="CharacterEllipsis"
+                                                   ToolTipService.ToolTip="{Binding OutputDirectory, Converter={StaticResource Localize}}" />
+                                    </Border>
+                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
+                                            Command="{Binding ChooseOutputCommand}" AutomationProperties.AutomationId="UpscalerChooseOutput" />
+                                    <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Command="{Binding OpenOutputCommand}"
+                                            loc:Loc.ToolTip="Open destination" loc:Loc.AutomationName="Open destination">
+                                        <FontIcon Glyph="&#xE8B7;" FontSize="13" />
+                                    </Button>
+                                </Grid>
+                                <CheckBox loc:Loc.Content="Hide generated files" MinHeight="0"
+                                          IsChecked="{Binding HideGeneratedFiles, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="UpscalerHideGenerated" />
+                                <CheckBox loc:Loc.Content="Use output folder = input folder" MinHeight="0"
+                                          IsChecked="{Binding UseInputFolder, Mode=TwoWay}"
+                                          AutomationProperties.AutomationId="UpscalerUseInputFolder" />
+                            </StackPanel>
+
                             <StackPanel Spacing="6" Visibility="{Binding ShowAlgorithm, Converter={StaticResource BoolToVisibility}}">
                                 <TextBlock loc:Loc.Text="Resampling algorithm" Style="{StaticResource CaptionTextStyle}" />
                                 <ComboBox ItemsSource="{Binding Algorithms}" SelectedItem="{Binding SelectedAlgorithm, Mode=TwoWay}"
-                                          DisplayMemberPath="DisplayLabel" />
+                                          DisplayMemberPath="DisplayLabel" HorizontalAlignment="Stretch" />
                                 <TextBlock loc:Loc.Text="Nearest preserves pixel art; Lanczos is the best general default; Mitchell is softer."
                                            Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
                             </StackPanel>
@@ -294,41 +336,6 @@
                             </Grid>
                             <ToggleSwitch loc:Loc.Header="Preserve aspect ratio" IsOn="{Binding PreserveAspect, Mode=TwoWay}" />
 
-                            <Border Height="1" Background="{ThemeResource DividerBrush}" />
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="Output format" Style="{StaticResource CaptionTextStyle}" />
-                                <ComboBox ItemsSource="{Binding OutputFormats}" SelectedItem="{Binding SelectedOutputFormat, Mode=TwoWay}"
-                                          DisplayMemberPath="DisplayLabel" />
-                                <TextBlock loc:Loc.Text="Same as source keeps the original format when the engine can write it; otherwise PNG is used."
-                                           Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
-                            </StackPanel>
-                            <StackPanel Spacing="6" Visibility="{Binding ShowOutputQuality, Converter={StaticResource BoolToVisibility}}">
-                                <Grid>
-                                    <TextBlock loc:Loc.Text="Output quality" Style="{StaticResource CaptionTextStyle}" />
-                                    <TextBlock Text="{Binding OutputQuality, Converter={StaticResource Localize}}" HorizontalAlignment="Right" Style="{StaticResource CaptionTextStyle}" />
-                                </Grid>
-                                <Slider Minimum="1" Maximum="100" StepFrequency="1" Value="{Binding OutputQuality, Mode=TwoWay}" />
-                            </StackPanel>
-                            <StackPanel Spacing="4">
-                                <TextBlock loc:Loc.Text="Destination" Style="{StaticResource CaptionTextStyle}" />
-                                <Grid ColumnSpacing="6">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Border Background="{ThemeResource SubtleSurfaceBrush}" CornerRadius="6" Padding="9,6">
-                                        <TextBlock Text="{Binding OutputDirectory, Converter={StaticResource Localize}}" FontSize="11" TextTrimming="CharacterEllipsis"
-                                                   ToolTipService.ToolTip="{Binding OutputDirectory, Converter={StaticResource Localize}}" />
-                                    </Border>
-                                    <Button Grid.Column="1" loc:Loc.Content="Choose" Style="{StaticResource SecondaryButtonStyle}"
-                                            Command="{Binding ChooseOutputCommand}" AutomationProperties.AutomationId="UpscalerChooseOutput" />
-                                    <Button Grid.Column="2" Style="{StaticResource IconButtonStyle}" Command="{Binding OpenOutputCommand}"
-                                            loc:Loc.ToolTip="Open destination" loc:Loc.AutomationName="Open destination">
-                                        <FontIcon Glyph="&#xE8B7;" FontSize="13" />
-                                    </Button>
-                                </Grid>
-                            </StackPanel>
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />

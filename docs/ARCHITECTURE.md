@@ -9,7 +9,7 @@ PixelForge is a layered .NET 10 WinUI 3 desktop application. The UI never embeds
 | `PixelForge.Domain` | Models, interfaces, capability catalogues, settings contracts |
 | `PixelForge.Application` | Job orchestration, capability probing, model management, media inspection |
 | `PixelForge.Infrastructure` | SQLite persistence, settings, logging, paths, process runner, diagnostics |
-| `PixelForge.Engines.*` | FFmpeg, ImageMagick, documents, archives, image tools, upscaling, OCR |
+| `PixelForge.Engines.*` | FFmpeg, ImageMagick, documents, archives, image tools, upscaling, OCR, stable-diffusion.cpp generation |
 | `PixelForge.Composition` | Dependency injection and service registration |
 | `PixelForge.Presentation.WinUI` | WinUI 3 views, view models, navigation, shell |
 | `PixelForge.Tests.*` | Unit, integration, and UI verification |
@@ -33,6 +33,7 @@ PixelForge is a layered .NET 10 WinUI 3 desktop application. The UI never embeds
 | ImageMagick | Magick.NET native library |
 | ONNX Runtime/DirectML | In-process inference sessions; CPU fallback |
 | NCNN/Vulkan | Downloaded runtime invoked as a separate process |
+| stable-diffusion.cpp | Downloaded runtime (ROCm, Vulkan, CUDA 12, or CPU) run as a loopback server process; GGUF/SafeTensors bundles with external VAE/text encoders and live step previews |
 | llama.cpp | Downloaded local server bound to loopback for advanced OCR |
 
 ## Data

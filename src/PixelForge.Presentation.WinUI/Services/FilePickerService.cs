@@ -51,7 +51,7 @@ public sealed class FilePickerService : IFilePickerService
                 picker.FileTypeFilter.Add(extension);
         }
 
-        Initialize(picker);
+        if (!Initialize(picker)) return [];
         var files = await picker.PickMultipleFilesAsync();
         return files?.Select(f => f.Path).Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
     }
@@ -72,7 +72,7 @@ public sealed class FilePickerService : IFilePickerService
             extensions.Add("*");
         foreach (var extension in extensions)
             picker.FileTypeFilter.Add(extension);
-        Initialize(picker);
+        if (!Initialize(picker)) return [];
         var files = await picker.PickMultipleFilesAsync();
         return files?.Select(f => f.Path).Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
     }
@@ -86,20 +86,50 @@ public sealed class FilePickerService : IFilePickerService
         };
         foreach (var extension in FormatCatalog.GetInputExtensions(MediaCategory.Image))
             picker.FileTypeFilter.Add(extension);
-        Initialize(picker);
+        if (!Initialize(picker)) return [];
         var files = await picker.PickMultipleFilesAsync();
         return files?.Select(f => f.Path).Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
+    }
+
+    // PRE-09: the picker API only accepts known-library locations; map
+    // the caller's directory to the nearest known library instead of
+    // ignoring the parameter and always opening Pictures.
+    private static PickerLocationId MapStartLocation(string? initialDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(initialDirectory) || !Directory.Exists(initialDirectory))
+            return PickerLocationId.PicturesLibrary;
+        try
+        {
+            var full = Path.GetFullPath(initialDirectory);
+            (string? Path, PickerLocationId Location)[] known =
+            [
+                (Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), PickerLocationId.PicturesLibrary),
+                (Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), PickerLocationId.DocumentsLibrary),
+                (Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), PickerLocationId.MusicLibrary),
+                (Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), PickerLocationId.VideosLibrary),
+                (Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), PickerLocationId.Desktop),
+                (Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), PickerLocationId.Downloads)
+            ];
+            foreach (var (knownPath, location) in known)
+            {
+                if (!string.IsNullOrWhiteSpace(knownPath) &&
+                    full.StartsWith(knownPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    return location;
+            }
+        }
+        catch { }
+        return PickerLocationId.ComputerFolder;
     }
 
     public async Task<string?> PickFolderAsync(string? initialDirectory = null)
     {
         var picker = new FolderPicker
         {
-            SuggestedStartLocation = PickerLocationId.PicturesLibrary,
+            SuggestedStartLocation = MapStartLocation(initialDirectory),
             CommitButtonText = Loc.T("Use this folder")
         };
         picker.FileTypeFilter.Add("*");
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var folder = await picker.PickSingleFolderAsync();
         return folder?.Path;
     }
@@ -112,7 +142,7 @@ public sealed class FilePickerService : IFilePickerService
             SuggestedStartLocation = PickerLocationId.Downloads
         };
         picker.FileTypeFilter.Add(".onnx");
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
     }
@@ -126,7 +156,7 @@ public sealed class FilePickerService : IFilePickerService
         };
         picker.FileTypeFilter.Add(".ttf");
         picker.FileTypeFilter.Add(".otf");
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
     }
@@ -139,7 +169,7 @@ public sealed class FilePickerService : IFilePickerService
             SuggestedFileName = suggestedName
         };
         picker.FileTypeChoices.Add("JSON", new List<string> { ".json" });
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var file = await picker.PickSaveFileAsync();
         return file?.Path;
     }
@@ -152,7 +182,7 @@ public sealed class FilePickerService : IFilePickerService
             SuggestedFileName = suggestedName
         };
         picker.FileTypeChoices.Add("Text", new List<string> { ".txt" });
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var file = await picker.PickSaveFileAsync();
         return file?.Path;
     }
@@ -165,16 +195,27 @@ public sealed class FilePickerService : IFilePickerService
             SuggestedStartLocation = PickerLocationId.DocumentsLibrary
         };
         picker.FileTypeFilter.Add(".json");
-        Initialize(picker);
+        if (!Initialize(picker)) return null;
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
     }
 
-    private static void Initialize(object picker)
+    // PRE-20: returns false when uninitialized (no window yet / closing);
+    // every Pick* then returns an empty/null result instead of throwing
+    // InvalidOperationException from an unassociated picker.
+    private static bool Initialize(object picker)
     {
         var window = App.MainWindow;
-        if (window is null) return;
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+        if (window is null) return false;
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

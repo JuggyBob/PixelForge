@@ -529,4 +529,14 @@
         <Setter Property="Spacing" Value="8" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
+
+    <!-- Shared ComboBox sizing: tighter content padding than the WinUI
+         default template so short selections do not sit in a wide blank
+         field. Selection display itself is unaffected. -->
+    <Style TargetType="ComboBox">
+        <Setter Property="Padding" Value="10,6,10,6" />
+        <Setter Property="MinHeight" Value="34" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+    </Style>
 </ResourceDictionary>
