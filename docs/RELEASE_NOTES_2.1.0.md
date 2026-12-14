@@ -4,7 +4,7 @@ PixelForge is a local Windows studio for converting, processing, upscaling, and
 OCR-ing media. It runs on your PC; no account or cloud upload is required.
 2.1.0 adds local AI image generation through stable-diffusion.cpp, hardware-aware
 runtime selection (ROCm/Vulkan/CUDA 12/CPU), generation steps and source-first
-templates in Pipelines, and a round of runtime, download-validation, and UI fixes.
+templates in Pipelines, and the December full-codebase hardening pass.
 
 > **Unsigned release.** The v2.1.0 assets are not code-signed. Windows
 > SmartScreen may show a warning. Verify the SHA-256 checksums below before
@@ -30,18 +30,24 @@ Final asset sizes and SHA-256 values:
 
 ## What's new
 
-- **AI Images workspace** with local text-to-image generation through a downloadable stable-diffusion.cpp runtime: GGUF bundles (for example Z-Image Turbo) and SafeTensors checkpoints (for example SDXL-family models), Create/Edit/Transform/Inpaint/Extend/Reference modes, editable resolution/sampler/scheduler, seed controls, batch and runs, presets, a results gallery, and live step previews during sampling.
-- **Hardware-aware runtime selection** (AMD: ROCm then Vulkan then CPU; NVIDIA: CUDA 12 then Vulkan then CPU; Intel: Vulkan then CPU) with an explicit backend picker in the AI Images panel and Settings. Alternative-backend updates require confirmation.
+- **AI Images workspace with local text-to-image generation** through a downloadable stable-diffusion.cpp runtime: GGUF bundles (for example Z-Image Turbo) and SafeTensors checkpoints (for example SDXL-family models), Create/Edit/Transform/Inpaint/Extend/Reference modes, editable resolution/sampler/scheduler, seed controls, batch and runs, presets, a results gallery with copy and send-to-upscaler actions, and live step previews during sampling.
+- **Hardware-aware runtime selection** (AMD: ROCm then Vulkan then CPU; NVIDIA: CUDA 12 then Vulkan then CPU; Intel: Vulkan then CPU) with an explicit backend picker in the AI Images panel and Settings. ROCm builds are supported on AMD hardware with automatic HIP library compatibility handling. Alternative-backend updates require confirmation and never silently replace the installed backend.
 - **Generation in Pipelines**: the Generate image action seeds its own inputs, and the "Generate and upscale images" template is source-first (Generate, AI upscale, Output). Input nodes remain addable for hybrid graphs.
+- The first-run onboarding tour now includes an AI Images step (11 steps total).
 
-## Fixes
+## Hardening and fixes
 
-- Model downloads failing validation through a mis-resolved validation host (only the bundled cli host is used now, with an in-process fallback).
-- ROCm runtime loading (libhipblaslt.dll shim for ROCm's hipblaslt.dll).
-- Folder-imported SD bundles binding foreign VAE/text encoders; they now re-resolve against their own subtree.
-- The sd.cpp engine being permanently reported unavailable after startup probing.
-- Pipeline editor crash on Input deletion and absent-Input chain validation.
-- Blank editable AI combo boxes and clipped runtime-panel buttons.
+2.1.0 carries the December full-codebase audit pass: 273 findings catalogued across all subsystems, with all 30 High-severity issues fixed plus the highest-impact Mediums and follow-up residuals. Highlights for existing features:
+
+- Model validation now runs in a subprocess host so a hostile or corrupt ONNX file cannot crash the app while being vetted; downloads remain SHA-256 verified before installation.
+- Video upscaling streams frames with correct per-frame timestamps instead of assuming constant frame timing.
+- Archive extraction rejects malicious tar links and fails closed over inspection caps; settings and watch-folder state decode strictly instead of silently defaulting on corruption.
+- Runtime and model downloads verify against full-payload integrity manifests, and the release pipeline checks pinned hashes before packaging.
+
+## Changed
+
+- FFmpeg updated to the 9.1 build (the previous dated autobuild expired upstream).
+- Repeat image generations start faster: model verification is cached per app session instead of re-reading multi-GB bundles before every generation (full SHA-256 verification still runs on first use).
 
 ## Verification
 
