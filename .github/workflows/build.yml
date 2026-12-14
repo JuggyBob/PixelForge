@@ -1,0 +1,31 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK (pinned by global.json)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.404"
+
+      - name: Restore with committed lock files
+        run: dotnet restore PixelForge.sln --use-lock-file --locked-mode
+
+      - name: Build solution (x64)
+        run: dotnet build PixelForge.sln -c Release -p:Platform=x64 --no-restore
+
+      # Unit tests only: integration/UI tests need fetched payloads or an
+      # interactive desktop (see docs/BUILDING.md), so they stay local.
+      - name: Run unit tests
+        run: dotnet test tests\PixelForge.Tests.Unit\PixelForge.Tests.Unit.csproj -c Release --no-build
