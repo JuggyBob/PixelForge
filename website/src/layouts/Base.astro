@@ -52,19 +52,56 @@ const here = (p: string) => path === p;
       <slot />
     </main>
 
-    <footer class="border-t border-line/60 mt-24">
-      <div class="mx-auto max-w-6xl px-4 sm:px-6 py-10 flex flex-col sm:flex-row gap-6 items-start sm:items-center justify-between text-sm text-muted">
-        <div class="flex items-center gap-3">
-          <img src={full("img/logo.png")} alt="" class="w-7 h-7 rounded-lg" />
-          <span>PixelForge — local media studio for Windows. Apache-2.0.</span>
+    <footer class="relative border-t border-line/60 mt-24 overflow-hidden">
+      <div class="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-peach/50 to-transparent" aria-hidden="true"></div>
+      <div class="relative mx-auto max-w-6xl px-4 sm:px-6 pt-14 pb-8">
+        <div class="grid gap-10 md:grid-cols-[1.5fr_1fr_1fr_1fr]">
+          <div class="min-w-0">
+            <a href={base} class="flex items-center gap-3 w-fit">
+              <img src={full("img/logo.png")} alt="PixelForge logo" class="w-10 h-10 rounded-xl shadow-[0_0_24px_rgba(255,140,80,0.4)]" />
+              <span class="font-display font-bold text-xl tracking-tight">Pixel<span class="text-peach">Forge</span></span>
+            </a>
+            <p class="mt-4 text-sm text-sand leading-relaxed max-w-xs">A local Windows studio for converting, processing, upscaling, OCR — and now generating images. Everything runs on your PC.</p>
+            <div class="mt-4 flex flex-wrap gap-2">
+              <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-peach/35 text-peach">v2.1.0</span>
+              <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-line text-muted">Apache-2.0</span>
+              <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-line text-muted">100% local</span>
+            </div>
+          </div>
+          <nav aria-label="Explore">
+            <div class="font-mono text-[11px] tracking-[0.22em] uppercase text-peach/80">Explore</div>
+            <ul class="mt-4 space-y-2.5 text-sm text-sand">
+              <li><a class="hover:text-peach transition" href={full("#features")}>Features</a></li>
+              <li><a class="hover:text-peach transition" href={full("#gallery")}>Screenshots</a></li>
+              <li><a class="hover:text-peach transition" href={full("#download")}>Download</a></li>
+              <li><a class="hover:text-peach transition" href={full("docs/")}>Docs</a></li>
+            </ul>
+          </nav>
+          <nav aria-label="Resources">
+            <div class="font-mono text-[11px] tracking-[0.22em] uppercase text-peach/80">Resources</div>
+            <ul class="mt-4 space-y-2.5 text-sm text-sand">
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/releases/latest" target="_blank" rel="noopener">Releases</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/docs/SUPPORTED_FORMATS.md" target="_blank" rel="noopener">Supported formats</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/docs/BUILDING.md" target="_blank" rel="noopener">Building from source</a></li>
+            </ul>
+          </nav>
+          <nav aria-label="Project">
+            <div class="font-mono text-[11px] tracking-[0.22em] uppercase text-peach/80">Project</div>
+            <ul class="mt-4 space-y-2.5 text-sm text-sand">
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge" target="_blank" rel="noopener">GitHub repository</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/CODE_SIGNING.md" target="_blank" rel="noopener">Code signing policy</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy</a></li>
+              <li><a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a></li>
+            </ul>
+          </nav>
         </div>
-        <div class="flex flex-wrap gap-x-5 gap-y-2">
-          <a class="hover:text-peach transition" href={full("docs/")}>Docs</a>
-          <a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/releases/latest" target="_blank" rel="noopener">Releases</a>
-          <a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge" target="_blank" rel="noopener">Source</a>
-          <a class="hover:text-peach transition" href="https://github.com/JuggyBob/PixelForge/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+        <div class="mt-12 pt-6 border-t border-line/50 flex flex-col sm:flex-row gap-3 items-start sm:items-center justify-between text-xs text-muted">
+          <span>© 2026 PixelForge contributors</span>
+          <span class="font-mono">Runs entirely on your PC · No telemetry · No uploads</span>
         </div>
       </div>
+      <div aria-hidden="true" class="pointer-events-none select-none text-center font-display font-bold leading-none text-[19vw] -mb-[7vw] bg-gradient-to-b from-peach/15 to-transparent bg-clip-text text-transparent">PixelForge</div>
     </footer>
 
     <button id="to-top" aria-label="Back to top" class="fixed bottom-5 right-5 z-40 w-11 h-11 rounded-full glass items-center justify-center text-peach hover:text-cream transition hidden md:flex opacity-0 pointer-events-none">
