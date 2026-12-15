@@ -1,6 +1,6 @@
 ---
 import "../styles/global.css";
-import { releaseTag } from "../data/release";
+import { releaseTag, releaseVersion } from "../data/release";
 
 interface Props {
   title?: string;
@@ -139,6 +139,53 @@ const here = (p: string) => path === p;
         });
       });
       })();
+    </script>
+
+    <script is:inline define:vars={{ BUILD_TAG: releaseTag, BUILD_VERSION: releaseVersion }}>
+      // Runtime release updater: refreshes build-time version values from the
+      // latest GitHub release so a stale build never shows an old version.
+      // Selectors below are PixelForge-specific (see report): the current
+      // pill/badge are span.rounded-full, the download eyebrow is a
+      // div with tracking-[0.25em], and the docs unsigned notes are
+      // p/li mentioning "unsigned". The historical hero pill is a
+      // div.rounded-full and the gallery caption is a plain p, so neither
+      // is ever matched here.
+      (async () => { try {
+        const REPO = "JuggyBob/PixelForge";
+        const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json" } });
+        if (!res.ok) return;
+        const rel = await res.json();
+        const tag = rel.tag_name;
+        if (!tag) return;
+        const ver = tag.replace(/^v/, "");
+        const swap = (el) => { if (!el) return; const t = el.textContent; if (BUILD_TAG && t.includes(BUILD_TAG)) el.textContent = t.split(BUILD_TAG).join(tag); else if (BUILD_VERSION && t.includes(BUILD_VERSION)) el.textContent = t.split(BUILD_VERSION).join(ver); };
+        const swapText = (el) => {
+          if (!el || (!BUILD_TAG && !BUILD_VERSION)) return;
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            let t = node.nodeValue;
+            if (BUILD_TAG && t.includes(BUILD_TAG)) t = t.split(BUILD_TAG).join(tag);
+            else if (BUILD_VERSION && t.includes(BUILD_VERSION)) t = t.split(BUILD_VERSION).join(ver);
+            if (t !== node.nodeValue) node.nodeValue = t;
+          }
+        };
+        document.querySelectorAll("a[href]").forEach((a) => {
+          const h = a.getAttribute("href") || "";
+          if (h.includes("/releases/download/")) {
+            const f = h.split("/").pop();
+            const want = BUILD_VERSION ? f.split(BUILD_VERSION).join(ver) : f;
+            const m = (rel.assets || []).find((x) => x.name === want) || (rel.assets || []).find((x) => x.name === f);
+            if (m) a.setAttribute("href", m.browser_download_url);
+            else if (BUILD_VERSION) a.setAttribute("href", h.replace(BUILD_TAG, tag).split(BUILD_VERSION).join(ver));
+          } else if (h.includes("/releases/tag/") && BUILD_TAG) a.setAttribute("href", h.split(BUILD_TAG).join(tag));
+          else if (h.endsWith("/releases/latest") && a.classList.contains("spot-card")) { const m = (rel.assets || []).find((x) => x.name.includes("Setup") && x.name.toLowerCase().endsWith(".exe")); if (m) a.setAttribute("href", m.browser_download_url); }
+          swap(a);
+        });
+        document.querySelectorAll('button, [class*="eyebrow"], [class*="pill"], [class*="badge"], [class*="chip"], span.rounded-full, div[class*="tracking-[0.25em]"]').forEach(swap);
+        document.querySelectorAll("h1,h2,h3").forEach((h) => { if (/^Get\b|^Download\b/.test(h.textContent.trim())) swap(h); });
+        document.querySelectorAll("p,li").forEach((el) => { if (/is (published )?unsigned/.test(el.textContent)) swapText(el); });
+      } catch (e) {} })();
     </script>
   </body>
 </html>
