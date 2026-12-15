@@ -1,5 +1,6 @@
 ---
 import "../styles/global.css";
+import { releaseTag } from "../data/release";
 
 interface Props {
   title?: string;
@@ -63,7 +64,7 @@ const here = (p: string) => path === p;
             </a>
             <p class="mt-4 text-sm text-sand leading-relaxed max-w-xs">A local Windows studio for converting, processing, upscaling, OCR — and now generating images. Everything runs on your PC.</p>
             <div class="mt-4 flex flex-wrap gap-2">
-              <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-iris-soft/35 text-iris-soft">v2.1.0</span>
+              {releaseTag && <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-iris-soft/35 text-iris-soft">{releaseTag}</span>}
               <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-iris-soft/35 text-iris-soft">C# / .NET + WinUI</span>
               <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-line text-muted">Apache-2.0</span>
               <span class="text-[11px] font-mono px-2.5 py-1 rounded-full border border-line text-muted">100% local</span>

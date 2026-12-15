@@ -1,5 +1,6 @@
 ---
 import Base from "../layouts/Base.astro";
+import { releaseTag } from "../data/release";
 
 const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
@@ -17,7 +18,7 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Install</h2>
         <p class="mt-3 text-sand leading-relaxed">Pick one package from the <a class="text-iris-soft hover:underline" href={base + "#download"}>download section</a>: the Inno Setup EXE (recommended), the MSI (managed deployments), or the portable ZIP. All are per-user and need no administrator rights. Windows 10 version 1809 (build 17763) or later is required; Windows 11 is recommended.</p>
-        <p class="mt-3 text-sand leading-relaxed">v2.1.0 is published unsigned, so SmartScreen may warn — verify downloads against <span class="font-mono text-iris-soft">SHA256SUMS.txt</span> on the release page first.</p>
+        <p class="mt-3 text-sand leading-relaxed">{releaseTag ? `${releaseTag} is published unsigned` : "The current release is published unsigned"}, so SmartScreen may warn — verify downloads against <span class="font-mono text-iris-soft">SHA256SUMS.txt</span> on the release page first.</p>
       </article>
 
       <article class="reveal">
@@ -72,7 +73,7 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Troubleshooting</h2>
         <ul class="mt-3 space-y-3 text-sand leading-relaxed">
-          <li><span class="text-cream font-medium">SmartScreen warning.</span> v2.1.0 is unsigned — confirm the SHA-256 in <span class="font-mono text-iris-soft">SHA256SUMS.txt</span>, then choose “More info → Run anyway”.</li>
+          <li><span class="text-cream font-medium">SmartScreen warning.</span> {releaseTag ? `${releaseTag} is unsigned` : "The current release is unsigned"} — confirm the SHA-256 in <span class="font-mono text-iris-soft">SHA256SUMS.txt</span>, then choose “More info → Run anyway”.</li>
           <li><span class="text-cream font-medium">Runtime download fails.</span> Switch the Runtime backend selector to Vulkan (or CPU) and retry — you never have to stay on the automatic choice. ROCm on Windows needs AMD ROCm HIP installed; the app handles the library naming automatically.</li>
           <li><span class="text-cream font-medium">A model will not load.</span> Use Manage models to check its recorded files and hashes; bundles with external VAE/encoders must sit in the expected sibling folders (for example <span class="font-mono text-iris-soft">vae\</span>, <span class="font-mono text-iris-soft">text_encoders\</span>) next to the main file.</li>
           <li><span class="text-cream font-medium">Still stuck?</span> Settings → Diagnostics produces a copyable report; file issues on <a class="text-iris-soft hover:underline" href="https://github.com/JuggyBob/PixelForge/issues" target="_blank" rel="noopener">GitHub</a>.</li>

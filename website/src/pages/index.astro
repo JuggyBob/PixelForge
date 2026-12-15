@@ -2,6 +2,7 @@
 import Base from "../layouts/Base.astro";
 import TiltFrame from "../components/TiltFrame.tsx";
 import GalleryRail from "../components/GalleryRail.tsx";
+import { releaseTag, setupExeUrl, msiUrl, portableUrl } from "../data/release";
 
 const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 const img = (p: string) => base + "img/" + p;
@@ -85,7 +86,7 @@ const marquee = ["PNG", "JPEG", "WebP", "AVIF", "MP4", "MKV", "MP3", "DOCX", "PD
 
       <div class="relative min-w-0">
         <div class="absolute -inset-8 bg-[radial-gradient(closest-side,rgba(139,92,246,0.22),transparent)] blur-2xl pointer-events-none"></div>
-        <TiltFrame client:visible src={img("ai-images.png")} alt="PixelForge AI Images generating a lighthouse image locally" titleBar="PixelForge — AI Images" />
+        <TiltFrame client:visible src={img("ai-images.png")} alt="PixelForge AI Images generating a lighthouse image locally" titleBar="PixelForge — AI Images" version={releaseTag} />
         <div class="hidden md:flex floaty absolute -left-6 -bottom-6 glass rounded-2xl px-4 py-3 items-center gap-3">
           <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
           <div class="text-xs leading-tight">
@@ -151,24 +152,24 @@ const marquee = ["PNG", "JPEG", "WebP", "AVIF", "MP4", "MKV", "MP3", "DOCX", "PD
   <!-- Download -->
   <section id="download" class="mx-auto max-w-6xl px-4 sm:px-6 pt-24 scroll-mt-28">
     <div class="reveal max-w-2xl">
-      <div class="font-mono text-xs tracking-[0.25em] text-iris-soft uppercase">Download v2.1.0</div>
+      <div class="font-mono text-xs tracking-[0.25em] text-iris-soft uppercase">Download{releaseTag ? ` ${releaseTag}` : ""}</div>
       <h2 class="mt-3 font-display text-4xl sm:text-5xl font-bold tracking-tight">Pick your installer</h2>
       <p class="mt-4 text-sand text-lg">Per-user installs, no administrator rights. Unsigned release — verify with `SHA256SUMS.txt` from the release page; SmartScreen may warn.</p>
     </div>
     <div class="mt-10 grid md:grid-cols-3 gap-5">
-      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.exe" class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
+      <a href={setupExeUrl} class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
         <div class="font-mono text-xs text-iris-soft">RECOMMENDED</div>
         <h3 class="mt-2 font-display text-2xl font-semibold">Setup EXE</h3>
         <p class="mt-2 text-sand text-sm leading-relaxed">Inno Setup installer with shortcuts and an uninstaller. 212 MB.</p>
         <span class="mt-5 inline-flex items-center gap-2 font-semibold text-iris-soft group-hover:gap-3 transition-all">Download <span aria-hidden="true">→</span></span>
       </a>
-      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Setup-2.1.0-x64.msi" class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
+      <a href={msiUrl} class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
         <div class="font-mono text-xs text-muted">ALTERNATIVE</div>
         <h3 class="mt-2 font-display text-2xl font-semibold">MSI</h3>
         <p class="mt-2 text-sand text-sm leading-relaxed">WiX per-user MSI for managed deployments. Refuses to coexist with the EXE install. 273 MB.</p>
         <span class="mt-5 inline-flex items-center gap-2 font-semibold text-iris-soft group-hover:gap-3 transition-all">Download <span aria-hidden="true">→</span></span>
       </a>
-      <a href="https://github.com/JuggyBob/PixelForge/releases/download/v2.1.0/PixelForge-Portable-2.1.0-x64.zip" class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
+      <a href={portableUrl} class="spot-card reveal glass rounded-3xl p-6 block hover:border-iris-soft/45 transition group min-w-0">
         <div class="font-mono text-xs text-muted">NO INSTALL</div>
         <h3 class="mt-2 font-display text-2xl font-semibold">Portable ZIP</h3>
         <p class="mt-2 text-sand text-sm leading-relaxed">Extract anywhere and run. Set <span class="font-mono text-iris-soft">PIXELFORGE_DATA_DIR</span> for a profile beside the exe. 323 MB.</p>

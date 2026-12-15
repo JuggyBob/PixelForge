@@ -4,9 +4,10 @@ interface Props {
   src: string;
   alt: string;
   titleBar?: string;
+  version?: string;
 }
 
-export default function TiltFrame({ src, alt, titleBar = "PixelForge" }: Props) {
+export default function TiltFrame({ src, alt, titleBar = "PixelForge", version }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [style, setStyle] = useState<React.CSSProperties>({});
   const [glare, setGlare] = useState({ x: 50, y: 50, o: 0 });
@@ -50,7 +51,9 @@ export default function TiltFrame({ src, alt, titleBar = "PixelForge" }: Props) 
         <span className="w-3 h-3 rounded-full bg-[#8b5cf6]" />
         <span className="w-3 h-3 rounded-full bg-[#6d28d9]" />
         <span className="ml-3 text-xs font-mono text-muted truncate">{titleBar}</span>
-        <span className="ml-auto hidden sm:inline-flex text-[10px] font-mono px-2 py-0.5 rounded-full border border-iris-soft/30 text-iris-soft">v2.1.0</span>
+        {version ? (
+          <span className="ml-auto hidden sm:inline-flex text-[10px] font-mono px-2 py-0.5 rounded-full border border-iris-soft/30 text-iris-soft">{version}</span>
+        ) : null}
       </div>
       <div className="relative overflow-hidden rounded-b-2xl">
         <img src={src} alt={alt} className="w-full h-auto block" loading="eager" />
