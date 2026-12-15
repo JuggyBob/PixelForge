@@ -52,7 +52,7 @@ export default function GalleryRail({ slides }: { slides: Slide[] }) {
             key={s.src}
             className={
               "snap-start shrink-0 w-[84%] sm:w-[520px] rounded-2xl border overflow-hidden transition-all duration-500 " +
-              (i === active ? "border-peach/50 shadow-[0_20px_60px_rgba(255,138,80,0.25)]" : "border-line/70 opacity-70")
+              (i === active ? "border-iris-soft/50 shadow-[0_20px_60px_rgba(139,92,246,0.25)]" : "border-line/70 opacity-70")
             }
           >
             <img src={s.src} alt={s.title} className="w-full h-auto block aspect-[16/10] object-cover object-top" loading={i === 0 ? "eager" : "lazy"} />
@@ -71,7 +71,7 @@ export default function GalleryRail({ slides }: { slides: Slide[] }) {
             aria-label="Previous screenshot"
             onClick={() => scrollTo(Math.max(0, active - 1))}
             disabled={active === 0}
-            className="w-10 h-10 rounded-full glass text-peach disabled:opacity-35 hover:text-cream transition flex items-center justify-center shrink-0"
+            className="w-10 h-10 rounded-full glass text-iris-soft disabled:opacity-35 hover:text-cream hover:shadow-[0_0_24px_rgba(139,92,246,0.45)] hover:-translate-y-px transition flex items-center justify-center shrink-0"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
           </button>
@@ -84,8 +84,8 @@ export default function GalleryRail({ slides }: { slides: Slide[] }) {
               className={
                 "h-9 px-3 rounded-full text-xs font-medium transition border " +
                 (i === active
-                  ? "bg-gradient-to-br from-peach-soft to-ember text-[#2a1408] border-transparent shadow-[0_4px_18px_rgba(255,138,80,0.5)]"
-                  : "border-line text-sand hover:text-cream hover:border-peach/40")
+                  ? "btn-sheen bg-gradient-to-br from-iris-soft to-iris text-[#17102e] border-transparent shadow-[0_4px_18px_rgba(139,92,246,0.5)]"
+                  : "border-line text-sand hover:text-cream hover:border-iris-soft/40")
               }
             >
               {s.title}
@@ -96,7 +96,7 @@ export default function GalleryRail({ slides }: { slides: Slide[] }) {
             aria-label="Next screenshot"
             onClick={() => scrollTo(Math.min(slides.length - 1, active + 1))}
             disabled={active === slides.length - 1}
-            className="w-10 h-10 rounded-full glass text-peach disabled:opacity-35 hover:text-cream transition flex items-center justify-center shrink-0"
+            className="w-10 h-10 rounded-full glass text-iris-soft disabled:opacity-35 hover:text-cream hover:shadow-[0_0_24px_rgba(139,92,246,0.45)] hover:-translate-y-px transition flex items-center justify-center shrink-0"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M12 5l7 7-7 7" /></svg>
           </button>

@@ -35,7 +35,7 @@ export default function TiltFrame({ src, alt, titleBar = "PixelForge" }: Props) 
     });
   };
 
-  const glareBg = "radial-gradient(600px circle at " + glare.x + "% " + glare.y + "%, rgba(255,190,140,0.16), transparent 60%)";
+  const glareBg = "radial-gradient(600px circle at " + glare.x + "% " + glare.y + "%, rgba(185,165,255,0.16), transparent 60%)";
 
   return (
     <div
@@ -43,14 +43,14 @@ export default function TiltFrame({ src, alt, titleBar = "PixelForge" }: Props) 
       onPointerMove={onMove}
       onPointerLeave={onLeave}
       style={style}
-      className="relative rounded-2xl border border-peach/25 bg-panel shadow-[0_40px_120px_rgba(0,0,0,0.55),0_0_80px_rgba(255,138,80,0.18)] will-change-transform"
+      className="relative rounded-2xl border border-iris-soft/25 bg-panel shadow-[0_40px_120px_rgba(0,0,0,0.55),0_0_80px_rgba(139,92,246,0.18)] will-change-transform"
     >
       <div className="flex items-center gap-2 px-4 py-3 border-b border-line/70 rounded-t-2xl bg-coal-2/80">
-        <span className="w-3 h-3 rounded-full bg-[#ff5f57]" />
-        <span className="w-3 h-3 rounded-full bg-[#febc2e]" />
-        <span className="w-3 h-3 rounded-full bg-[#28c840]" />
+        <span className="w-3 h-3 rounded-full bg-[#b9a5ff]" />
+        <span className="w-3 h-3 rounded-full bg-[#8b5cf6]" />
+        <span className="w-3 h-3 rounded-full bg-[#6d28d9]" />
         <span className="ml-3 text-xs font-mono text-muted truncate">{titleBar}</span>
-        <span className="ml-auto hidden sm:inline-flex text-[10px] font-mono px-2 py-0.5 rounded-full border border-peach/30 text-peach">v2.1.0</span>
+        <span className="ml-auto hidden sm:inline-flex text-[10px] font-mono px-2 py-0.5 rounded-full border border-iris-soft/30 text-iris-soft">v2.1.0</span>
       </div>
       <div className="relative overflow-hidden rounded-b-2xl">
         <img src={src} alt={alt} className="w-full h-auto block" loading="eager" />

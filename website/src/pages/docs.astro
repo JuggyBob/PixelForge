@@ -7,7 +7,7 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
 
 <Base title="Docs — PixelForge" description="Install PixelForge, generate your first image locally, build pipelines, and check formats and data locations." path="docs">
   <section class="mx-auto max-w-6xl px-4 sm:px-6 pt-32 sm:pt-40 pb-4">
-    <div class="font-mono text-xs tracking-[0.25em] text-peach uppercase">Documentation</div>
+    <div class="font-mono text-xs tracking-[0.25em] text-iris-soft uppercase">Documentation</div>
     <h1 class="mt-3 font-display text-4xl sm:text-5xl font-bold tracking-tight">The essentials</h1>
     <p class="mt-4 text-sand text-lg max-w-2xl">Everything you need to go from download to a finished generation or automation — in five minutes. Full references live on GitHub.</p>
   </section>
@@ -16,17 +16,17 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
     <div class="space-y-12 min-w-0">
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Install</h2>
-        <p class="mt-3 text-sand leading-relaxed">Pick one package from the <a class="text-peach hover:underline" href={base + "#download"}>download section</a>: the Inno Setup EXE (recommended), the MSI (managed deployments), or the portable ZIP. All are per-user and need no administrator rights. Windows 10 version 1809 (build 17763) or later is required; Windows 11 is recommended.</p>
-        <p class="mt-3 text-sand leading-relaxed">v2.1.0 is published unsigned, so SmartScreen may warn — verify downloads against <span class="font-mono text-peach-soft">SHA256SUMS.txt</span> on the release page first.</p>
+        <p class="mt-3 text-sand leading-relaxed">Pick one package from the <a class="text-iris-soft hover:underline" href={base + "#download"}>download section</a>: the Inno Setup EXE (recommended), the MSI (managed deployments), or the portable ZIP. All are per-user and need no administrator rights. Windows 10 version 1809 (build 17763) or later is required; Windows 11 is recommended.</p>
+        <p class="mt-3 text-sand leading-relaxed">v2.1.0 is published unsigned, so SmartScreen may warn — verify downloads against <span class="font-mono text-iris-soft">SHA256SUMS.txt</span> on the release page first.</p>
       </article>
 
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Generate your first image</h2>
         <ol class="mt-4 space-y-3 text-sand leading-relaxed list-none">
-          <li class="flex gap-3"><span class="font-mono text-peach shrink-0">01</span><span>Open <span class="text-cream">AI Images</span>. Without a runtime you will see the panel below instead of the workspace.</span></li>
-          <li class="flex gap-3"><span class="font-mono text-peach shrink-0">02</span><span>Choose a <span class="text-cream">Runtime backend</span> (Automatic follows your GPU: AMD → ROCm then Vulkan, NVIDIA → CUDA 12 then Vulkan, Intel → Vulkan) and select <span class="text-cream">Download sd.cpp runtime</span>. The build is hash-verified before install.</span></li>
-          <li class="flex gap-3"><span class="font-mono text-peach shrink-0">03</span><span>Add models: download from the in-app catalogue or point PixelForge at your own folder of GGUF/SafeTensors files. Bundles with external VAE/text encoders are matched to their own folders automatically.</span></li>
-          <li class="flex gap-3"><span class="font-mono text-peach shrink-0">04</span><span>Write a prompt, set resolution/steps/sampler, and hit <span class="text-cream">Generate image</span>. Live previews stream into Results while sampling; finished images are verified and added to the gallery and History.</span></li>
+          <li class="flex gap-3"><span class="font-mono text-iris-soft shrink-0">01</span><span>Open <span class="text-cream">AI Images</span>. Without a runtime you will see the panel below instead of the workspace.</span></li>
+          <li class="flex gap-3"><span class="font-mono text-iris-soft shrink-0">02</span><span>Choose a <span class="text-cream">Runtime backend</span> (Automatic follows your GPU: AMD → ROCm then Vulkan, NVIDIA → CUDA 12 then Vulkan, Intel → Vulkan) and select <span class="text-cream">Download sd.cpp runtime</span>. The build is hash-verified before install.</span></li>
+          <li class="flex gap-3"><span class="font-mono text-iris-soft shrink-0">03</span><span>Add models: download from the in-app catalogue or point PixelForge at your own folder of GGUF/SafeTensors files. Bundles with external VAE/text encoders are matched to their own folders automatically.</span></li>
+          <li class="flex gap-3"><span class="font-mono text-iris-soft shrink-0">04</span><span>Write a prompt, set resolution/steps/sampler, and hit <span class="text-cream">Generate image</span>. Live previews stream into Results while sampling; finished images are verified and added to the gallery and History.</span></li>
         </ol>
         <p class="mt-4 text-sand leading-relaxed">First generation per app start includes a one-time integrity check of the model files plus the sd.cpp weight load; repeat generations reuse the warm server and cached verification.</p>
       </article>
@@ -34,7 +34,7 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Pipelines and templates</h2>
         <p class="mt-3 text-sand leading-relaxed">Generation is a <span class="text-cream">source step</span>: it creates its own inputs, so the built-in <em>Generate and upscale images</em> template runs Generate → AI upscale → Output with no Input node. Add an Input node whenever a graph should also consume files from disk — hybrid graphs work the same way. Templates, watch folders and the shared queue all validate before running.</p>
-        <p class="mt-3 text-sand">Deeper guides: <a class="text-peach hover:underline" href={gh + "docs/PIPELINES.md"} target="_blank" rel="noopener">Pipelines</a> · <a class="text-peach hover:underline" href={gh + "docs/WATCH_FOLDERS.md"} target="_blank" rel="noopener">Watch folders</a> · <a class="text-peach hover:underline" href={gh + "docs/CLI.md"} target="_blank" rel="noopener">CLI</a></p>
+        <p class="mt-3 text-sand">Deeper guides: <a class="text-iris-soft hover:underline" href={gh + "docs/PIPELINES.md"} target="_blank" rel="noopener">Pipelines</a> · <a class="text-iris-soft hover:underline" href={gh + "docs/WATCH_FOLDERS.md"} target="_blank" rel="noopener">Watch folders</a> · <a class="text-iris-soft hover:underline" href={gh + "docs/CLI.md"} target="_blank" rel="noopener">CLI</a></p>
       </article>
 
       <article class="reveal">
@@ -48,22 +48,22 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
               </tr>
             </thead>
             <tbody class="text-sand">
-              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-peach-soft">Images</td><td class="px-4 py-3">PNG, JPEG, WebP, AVIF, TIFF, BMP, GIF, ICO, JPEG XL, TGA, PNM, OpenEXR, HDR, QOI, DDS</td></tr>
-              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-peach-soft">Audio</td><td class="px-4 py-3">MP3, WAV, FLAC, M4A, AAC, OGG, Opus</td></tr>
-              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-peach-soft">Video</td><td class="px-4 py-3">MP4, MKV, MOV, WebM, AVI, animated GIF</td></tr>
-              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-peach-soft">Documents</td><td class="px-4 py-3">PDF, DOCX, ODT, RTF, TXT, HTML, Markdown; EPUB e-books</td></tr>
-              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-peach-soft">Archives</td><td class="px-4 py-3">ZIP, 7Z, TAR, GZ, BZ2, XZ, Zstandard</td></tr>
+              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-iris-soft">Images</td><td class="px-4 py-3">PNG, JPEG, WebP, AVIF, TIFF, BMP, GIF, ICO, JPEG XL, TGA, PNM, OpenEXR, HDR, QOI, DDS</td></tr>
+              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-iris-soft">Audio</td><td class="px-4 py-3">MP3, WAV, FLAC, M4A, AAC, OGG, Opus</td></tr>
+              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-iris-soft">Video</td><td class="px-4 py-3">MP4, MKV, MOV, WebM, AVI, animated GIF</td></tr>
+              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-iris-soft">Documents</td><td class="px-4 py-3">PDF, DOCX, ODT, RTF, TXT, HTML, Markdown; EPUB e-books</td></tr>
+              <tr class="border-t border-line/50"><td class="px-4 py-3 font-mono text-iris-soft">Archives</td><td class="px-4 py-3">ZIP, 7Z, TAR, GZ, BZ2, XZ, Zstandard</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="mt-3 text-sand text-sm">Exact input/output and codec tables: <a class="text-peach hover:underline" href={gh + "docs/SUPPORTED_FORMATS.md"} target="_blank" rel="noopener">SUPPORTED_FORMATS.md</a>. The converter only offers targets the installed engines report they can write.</p>
+        <p class="mt-3 text-sand text-sm">Exact input/output and codec tables: <a class="text-iris-soft hover:underline" href={gh + "docs/SUPPORTED_FORMATS.md"} target="_blank" rel="noopener">SUPPORTED_FORMATS.md</a>. The converter only offers targets the installed engines report they can write.</p>
       </article>
 
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Data and privacy</h2>
         <ul class="mt-3 space-y-2 text-sand leading-relaxed">
           <li>· All processing is local. No telemetry, no account, no uploads.</li>
-          <li>· Profile, history, settings and downloaded runtimes live in <span class="font-mono text-peach-soft">%LOCALAPPDATA%\PixelForge</span> (portable ZIP: beside the exe when <span class="font-mono text-peach-soft">PIXELFORGE_DATA_DIR</span> is set).</li>
+          <li>· Profile, history, settings and downloaded runtimes live in <span class="font-mono text-iris-soft">%LOCALAPPDATA%\PixelForge</span> (portable ZIP: beside the exe when <span class="font-mono text-iris-soft">PIXELFORGE_DATA_DIR</span> is set).</li>
           <li>· Your own media and model folders are never moved or modified in place; outputs follow your collision policy.</li>
           <li>· The only network actions are downloads you explicitly start and the optional, off-by-default update check.</li>
         </ul>
@@ -72,10 +72,10 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
       <article class="reveal">
         <h2 class="font-display text-2xl font-semibold">Troubleshooting</h2>
         <ul class="mt-3 space-y-3 text-sand leading-relaxed">
-          <li><span class="text-cream font-medium">SmartScreen warning.</span> v2.1.0 is unsigned — confirm the SHA-256 in <span class="font-mono text-peach-soft">SHA256SUMS.txt</span>, then choose “More info → Run anyway”.</li>
+          <li><span class="text-cream font-medium">SmartScreen warning.</span> v2.1.0 is unsigned — confirm the SHA-256 in <span class="font-mono text-iris-soft">SHA256SUMS.txt</span>, then choose “More info → Run anyway”.</li>
           <li><span class="text-cream font-medium">Runtime download fails.</span> Switch the Runtime backend selector to Vulkan (or CPU) and retry — you never have to stay on the automatic choice. ROCm on Windows needs AMD ROCm HIP installed; the app handles the library naming automatically.</li>
-          <li><span class="text-cream font-medium">A model will not load.</span> Use Manage models to check its recorded files and hashes; bundles with external VAE/encoders must sit in the expected sibling folders (for example <span class="font-mono text-peach-soft">vae\</span>, <span class="font-mono text-peach-soft">text_encoders\</span>) next to the main file.</li>
-          <li><span class="text-cream font-medium">Still stuck?</span> Settings → Diagnostics produces a copyable report; file issues on <a class="text-peach hover:underline" href="https://github.com/JuggyBob/PixelForge/issues" target="_blank" rel="noopener">GitHub</a>.</li>
+          <li><span class="text-cream font-medium">A model will not load.</span> Use Manage models to check its recorded files and hashes; bundles with external VAE/encoders must sit in the expected sibling folders (for example <span class="font-mono text-iris-soft">vae\</span>, <span class="font-mono text-iris-soft">text_encoders\</span>) next to the main file.</li>
+          <li><span class="text-cream font-medium">Still stuck?</span> Settings → Diagnostics produces a copyable report; file issues on <a class="text-iris-soft hover:underline" href="https://github.com/JuggyBob/PixelForge/issues" target="_blank" rel="noopener">GitHub</a>.</li>
         </ul>
       </article>
     </div>
@@ -83,7 +83,7 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
     <aside class="reveal lg:sticky lg:top-28 min-w-0">
       <div class="text-xs font-mono tracking-[0.25em] text-muted uppercase mb-3">What you will see first</div>
       <div class="rounded-3xl border border-line bg-panel p-6 shadow-[0_24px_70px_rgba(0,0,0,0.45)]">
-        <div class="flex justify-center text-peach">
+        <div class="flex justify-center text-iris-soft">
           <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>
         </div>
         <div class="mt-3 text-center font-display font-semibold text-lg">Stable Diffusion runtime not installed</div>
@@ -91,10 +91,10 @@ const gh = "https://github.com/JuggyBob/PixelForge/blob/main/";
         <div class="mt-5 flex items-center justify-center gap-2 text-sm">
           <span class="text-muted">Runtime backend</span>
           <span class="px-3 py-1.5 rounded-lg bg-coal-2 border border-line font-medium">Automatic</span>
-          <span class="text-peach text-xs">▾</span>
+          <span class="text-iris-soft text-xs">▾</span>
         </div>
         <div class="mt-5 grid grid-cols-2 gap-2 text-sm font-medium">
-          <span class="text-center px-3 py-2.5 rounded-xl bg-gradient-to-br from-peach-soft to-ember text-[#2a1408]">Download sd.cpp runtime</span>
+          <span class="text-center px-3 py-2.5 rounded-xl bg-gradient-to-br from-iris-soft to-iris text-[#17102e]">Download sd.cpp runtime</span>
           <span class="text-center px-3 py-2.5 rounded-xl bg-coal-2 border border-line text-cream">Browse models</span>
           <span class="text-center px-3 py-2.5 rounded-xl bg-coal-2 border border-line text-muted">Check for updates</span>
           <span class="text-center px-3 py-2.5 rounded-xl bg-coal-2 border border-line text-cream">Open Settings</span>
